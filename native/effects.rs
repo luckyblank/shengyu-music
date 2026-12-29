@@ -1,119 +1,181 @@
 //! PCM-driven visual player, local synchronized lyrics and lossless poster export.
 use crate::art::{self, Art, ACC};
 use crate::library::Track;
+use crate::lyrics::Sheet;
 use ab_glyph::{Font, FontArc, ScaleFont};
 use eframe::egui::*;
 use image::{imageops, Rgba, RgbaImage};
 use std::f32::consts::{PI, TAU};
 use std::time::Duration;
 
-pub fn visual(ui: &mut Ui, art: &Art, t: &Track, spectrum: [f32; 32], seconds: f32) {
-    let r = ui.max_rect();
-    let p = ui.painter();
-    p.rect_filled(r, 0, art::rgb(0x080e14));
-    p.image(
-        art.mercury.id(),
-        r,
-        Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
-        Color32::from_white_alpha(50),
-    );
-    p.rect_filled(r, 0, Color32::from_black_alpha(105));
-    let scale = (r.width() / 1320.0).min(r.height() / 750.0).max(0.3);
-    let center = pos2(r.left() + r.width() * 0.33, r.center().y - 18.0 * scale);
-    let radius = 173.0 * scale;
-    let amplitude = spectrum.iter().map(|s| s.clamp(0.0, 1.0)).sum::<f32>() / 32.0;
-    // Rings respond only to measured PCM energy. Slow rotation is decorative.
-    for i in (1..=5).rev() {
-        p.circle_stroke(
-            center,
-            radius + 25.0 * scale + i as f32 * 9.0 * scale,
-            Stroke::new(
-                3.0 * scale,
-                Color32::from_rgba_unmultiplied(255, 98, 70, (amplitude * 12.0) as u8),
-            ),
-        );
-    }
-    let spin = if seconds.is_finite() {
-        seconds * 0.04
+pub const SCENES: [&str; 5] = ["自动换场", "星轨", "潮汐", "暮色", "极光"];
+pub fn visual(ui: &mut Ui, art: &Art, t: &Track, spectrum: [f32; 32], seconds: f32, choice: usize) {
+    let scene = if choice == 0 {
+        ((seconds / 24.) as usize) % 4
     } else {
-        0.0
+        (choice - 1) % 4
     };
-    for i in 0..160 {
-        let bin = i * 32 / 160;
-        let level = spectrum[bin].clamp(0.0, 1.0);
-        let angle = i as f32 / 160.0 * TAU - PI / 2.0 + spin;
-        let dir = Vec2::angled(angle);
-        let start = center + dir * (radius + 23.0 * scale);
-        let end = center + dir * (radius + (26.0 + level * 85.0) * scale);
-        let color = Color32::from_rgba_unmultiplied(
-            255,
-            (105.0 + level * 65.0) as u8,
-            (74.0 + level * 35.0) as u8,
-            (55.0 + level * 190.0) as u8,
-        );
-        p.line_segment([start, end], Stroke::new(2.0 * scale, color));
+    let r = ui.max_rect();
+    let paint = ui.painter();
+    let accent = [
+        art::rgb(0xff8058),
+        art::rgb(0x75dedd),
+        art::rgb(0xf0be79),
+        art::rgb(0xb296ff),
+    ][scene];
+    let c = pos2(464., 434.);
+    let level = |i: usize| spectrum[i % 32].clamp(0., 1.);
+    let energy = (0..32).map(level).sum::<f32>() / 32.;
+    paint.rect_filled(r, 0, art::rgb(0x080e14));
+    let asset = if scene == 0 {
+        &art.mercury
+    } else {
+        &art.cinema
+    };
+    let uv = if scene == 0 {
+        art::area(0.16, 0., 0.7, 1.)
+    } else {
+        art::area(0.14, (scene - 1) as f32 / 3. + 0.011, 0.70, 0.31)
+    };
+    paint.image(asset.id(), r, uv, Color32::from_white_alpha(166));
+    paint.rect_filled(r, 0, Color32::from_black_alpha(135));
+    // The visualizer is driven by the same spectrum as the player, after DSP.
+    // Position controls the slow orbit so pause and seek keep the scene in sync.
+    match scene {
+        0 => {
+            for ring in 0..4 {
+                paint.circle_stroke(
+                    c,
+                    232. + ring as f32 * 24.,
+                    Stroke::new(0.75f32, accent.gamma_multiply(0.22)),
+                );
+                let dir = Vec2::angled(ring as f32 * 2.13 + seconds * (0.22 + ring as f32 * 0.03));
+                let pt = c + dir * (232. + ring as f32 * 24.);
+                paint.circle_filled(pt, 3. + level(3 + ring * 4) * 13., accent);
+            }
+            for i in 0..192 {
+                let amplitude = level(i / 6);
+                let dir = Vec2::angled(i as f32 * TAU / 192. + seconds * 0.026);
+                let start = c + dir * 213.;
+                paint.line_segment(
+                    [start, start + dir * (6. + amplitude * 94.)],
+                    Stroke::new(2.1f32, accent.gamma_multiply(0.44 + amplitude * 0.56)),
+                );
+            }
+        }
+        1 => {
+            for j in 0..19 {
+                let fraction = j as f32 / 19.;
+                let mut path = Vec::with_capacity(165);
+                for i in 0..=164 {
+                    let ratio = i as f32 / 164.;
+                    let amplitude = level(i * 32 / 165);
+                    let x = c.x - 382. + 764. * ratio;
+                    let ripple = (ratio * 11. + seconds * 0.52 + fraction * 4.8).sin();
+                    let y = c.y
+                        + 360. * (fraction - 0.5)
+                        + ripple * (36. + amplitude * 102.)
+                        + (ratio * 21. - seconds * 0.71).cos() * 15.;
+                    path.push(pos2(x, y));
+                }
+                paint.add(Shape::line(
+                    path,
+                    Stroke::new(1.45f32, accent.gamma_multiply(0.23 + fraction * 0.55)),
+                ));
+            }
+        }
+        2 => {
+            for n in 0..96 {
+                let height = level(n / 3) * 175.;
+                let a = Vec2::angled((n as f32 / 96. - 0.5) * PI * 1.48 - PI / 2.);
+                let start = c + a * 216.;
+                paint.line_segment(
+                    [start, start + a * (12. + height)],
+                    Stroke::new(4f32, accent.gamma_multiply(0.52 + 0.48 * level(n / 3))),
+                );
+                paint.circle_filled(start + a * (25. + height), 1.8, accent);
+            }
+            for j in 0..16 {
+                let y = c.y + 140. + j as f32 * 9.;
+                let len = (16 - j) as f32 * 19. + level(j) * 64.;
+                paint.line_segment(
+                    [pos2(c.x - len, y), pos2(c.x + len, y)],
+                    Stroke::new(2f32, accent.gamma_multiply((16 - j) as f32 * 0.026)),
+                );
+            }
+        }
+        _ => {
+            for j in 0..5 {
+                let mut path = Vec::with_capacity(241);
+                for i in 0..=240 {
+                    let u = i as f32 / 240. * TAU;
+                    let phase = seconds * 0.18 + j as f32 * 0.48;
+                    let amp = level(i * 32 / 240) * 73.;
+                    let spread = 242.
+                        + (u * 3. + phase).sin() * 33.
+                        + (u * 5. - phase).cos() * 22.
+                        + amp
+                        + j as f32 * 8.;
+                    path.push(c + Vec2::angled(u + phase * 0.2) * spread);
+                }
+                let col = if j % 2 == 0 {
+                    accent
+                } else {
+                    art::rgb(0x72dacc)
+                };
+                paint.add(Shape::line(
+                    path,
+                    Stroke::new(1.7f32, col.gamma_multiply(0.72)),
+                ));
+            }
+        }
     }
-    art.disc(ui, art.texture(t), center.x, center.y, radius);
-    let x = r.left() + r.width() * 0.61;
-    let y = center.y - 105.0 * scale;
+    paint.circle_filled(c, 202. + energy * 13., Color32::from_black_alpha(150));
+    art.record(ui, art.texture(t), c.x, c.y, 191., seconds);
     art::label(
         ui,
-        x,
-        y,
-        "声屿音乐  /  音乐可视化",
-        14.0 * scale,
-        Color32::from_gray(156),
+        838.,
+        280.,
+        format!("声屿音乐     /     {}  0{}", SCENES[scene + 1], scene + 1),
+        15.,
+        accent,
     );
-    art::bold(
+    art::font(
         ui,
-        x,
-        y + 60.0 * scale,
-        art::shorten(&t.title, 15),
-        44.0 * scale,
+        834.,
+        359.,
+        &art::shorten(&t.title, 11),
+        48.,
         Color32::WHITE,
+        "serif",
     );
     art::label(
         ui,
-        x,
-        y + 110.0 * scale,
-        art::shorten(&t.artist, 25),
-        20.0 * scale,
-        Color32::from_gray(202),
+        840.,
+        422.,
+        art::shorten(&t.artist, 24),
+        21.,
+        Color32::from_gray(228),
     );
     art::label(
         ui,
-        x,
-        y + 146.0 * scale,
-        art::shorten(&t.album, 28),
-        14.0 * scale,
-        Color32::from_gray(140),
+        840.,
+        460.,
+        art::shorten(&t.album, 27),
+        15.,
+        Color32::from_gray(175),
     );
-    // A second, linear analyzer makes quieter tracks' fine detail readable.
-    let base = y + 250.0 * scale;
-    for (i, level) in spectrum.iter().enumerate() {
-        let left = x + i as f32 * 7.0 * scale;
-        let height = 3.0 + level.clamp(0.0, 1.0) * 48.0 * scale;
-        p.rect_filled(art::area(left, base - height, 3.0 * scale, height), 2, ACC);
+    for i in 0..32 {
+        let height = 3. + level(i) * 65.;
+        paint.rect_filled(
+            art::area(840. + i as f32 * 8., 554. - height, 4., height),
+            2,
+            accent,
+        );
     }
-    art::label(
-        ui,
-        r.left() + 44.0,
-        r.bottom() - 30.0,
-        "实时频谱",
-        12.0,
-        Color32::from_gray(120),
-    );
-    art::label(
-        ui,
-        r.right() - 160.0,
-        r.bottom() - 30.0,
-        "按 Esc 返回",
-        12.0,
-        Color32::from_gray(120),
-    );
-    ui.ctx().request_repaint_after(Duration::from_millis(33));
 }
 
+#[cfg(test)]
 fn current_line(lines: &[(f32, String)], time: f32) -> Option<usize> {
     lines
         .iter()
@@ -142,19 +204,48 @@ fn lyric_key(lines: &[(f32, String)]) -> u64 {
     hasher.finish()
 }
 
-pub fn lyrics(ui: &mut Ui, lines: &[(f32, String)], time: f32, color: [u8; 3]) -> Option<f32> {
+fn line_job(
+    text: &str,
+    split: Option<usize>,
+    font: FontId,
+    ink: Color32,
+    unplayed: Color32,
+    width: f32,
+) -> text::LayoutJob {
+    let mut job = text::LayoutJob::default();
+    let index = split
+        .filter(|&i| text.is_char_boundary(i))
+        .unwrap_or(text.len());
+    let (done, rest) = text.split_at(index);
+    job.wrap.max_width = width;
+    for (part, color) in [(done, ink), (rest, unplayed)] {
+        if !part.is_empty() {
+            job.append(
+                part,
+                0.,
+                TextFormat {
+                    font_id: font.clone(),
+                    color,
+                    ..Default::default()
+                },
+            )
+        }
+    }
+    job
+}
+pub fn lyrics(ui: &mut Ui, lines: &Sheet, time: f32, color: [u8; 3]) -> Option<f32> {
     if lines.is_empty() {
         let r = ui.max_rect();
         ui.painter().text(
             r.center(),
             Align2::CENTER_CENTER,
-            "暂无本地歌词",
+            "暂无同步歌词",
             FontId::proportional(18.0),
             Color32::from_gray(135),
         );
         return None;
     }
-    let current = current_line(lines, time);
+    let current = lines.current(time);
     let id = ui.id().with("synced-lyrics-state");
     let now = ui.input(|i| i.time);
     let key = lyric_key(lines);
@@ -167,7 +258,11 @@ pub fn lyrics(ui: &mut Ui, lines: &[(f32, String)], time: f32, color: [u8; 3]) -
         state.manual_until = now + 4.0;
     }
     let auto = (state.line != current || state.track != key) && now >= state.manual_until;
-    let active_color = Color32::from_rgb(color[0], color[1], color[2]);
+    let dark = ui.visuals().dark_mode;
+    let mut active_color = Color32::from_rgb(color[0], color[1], color[2]);
+    if !dark && (color[0] as u32 * 3 + color[1] as u32 * 6 + color[2] as u32) > 1450 {
+        active_color = Color32::from_rgb(color[0] / 2, color[1] / 2, color[2] / 2)
+    }
     let mut seek = None;
     let padding = (ui.available_height() * 0.40).max(12.0);
     ScrollArea::vertical()
@@ -181,18 +276,28 @@ pub fn lyrics(ui: &mut Ui, lines: &[(f32, String)], time: f32, color: [u8; 3]) -
                 let col = if active {
                     active_color
                 } else {
-                    Color32::from_gray(if distance <= 1 { 165 } else { 105 })
+                    Color32::from_gray(match (dark, distance <= 1) {
+                        (true, true) => 179,
+                        (true, false) => 125,
+                        (false, true) => 70,
+                        _ => 110,
+                    })
                 };
                 let font = FontId::new(
                     if active { 27.0 } else { 21.0 },
                     FontFamily::Name(if active { "bold" } else { "text" }.into()),
                 );
-                let galley = ui.painter().layout(
-                    text.clone(),
+                let split = current
+                    .filter(|&n| n == index)
+                    .and_then(|i| lines.sung(i, time));
+                let galley = ui.painter().layout_job(line_job(
+                    text,
+                    split,
                     font,
                     col,
-                    (ui.available_width() - 32.0).max(40.0),
-                );
+                    Color32::from_gray(if dark { 145 } else { 119 }),
+                    (ui.available_width() - 32.).max(40.),
+                ));
                 let h = galley.size().y.max(30.0) + 23.0;
                 let (r, response) =
                     ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
@@ -228,55 +333,72 @@ pub fn lyrics(ui: &mut Ui, lines: &[(f32, String)], time: f32, color: [u8; 3]) -
 
 fn floating_content(
     ui: &mut Ui,
-    lines: &[(f32, String)],
+    lines: &Sheet,
     time: f32,
     color: [u8; 3],
     open: &mut bool,
     native: bool,
 ) {
     let r = ui.max_rect();
-    let current = current_line(lines, time);
+    let current = lines.current(time);
     let text = current
         .and_then(|i| lines.get(i))
         .map(|(_, s)| s.as_str())
-        .unwrap_or("声屿音乐 · 暂无本地歌词");
-    let next = current
-        .and_then(|i| lines.get(i + 1))
+        .unwrap_or(if lines.is_empty() {
+            "声屿音乐 · 暂无同步歌词"
+        } else {
+            "声屿音乐"
+        });
+    let next = lines
+        .get(current.map_or(0, |i| i + 1))
         .map(|(_, s)| s.as_str())
         .unwrap_or("");
     let drag = ui.interact(r, ui.id().with("lyric-window-drag"), Sense::drag());
     if native && drag.drag_started() {
         ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
     }
-    let close = Rect::from_min_size(pos2(r.right() - 32.0, r.top() + 4.0), vec2(28.0, 28.0));
-    let response = ui.interact(close, ui.id().with("close-lyrics"), Sense::click());
-    ui.painter().text(
-        close.center(),
-        Align2::CENTER_CENTER,
-        "×",
-        FontId::proportional(24.0),
-        if response.hovered() {
-            ACC
-        } else {
-            Color32::from_gray(148)
-        },
-    );
-    if response.clicked() {
-        *open = false;
+    if ui.rect_contains_pointer(r) {
+        let close = Rect::from_min_size(pos2(r.right() - 32.0, r.top() + 4.0), vec2(28.0, 28.0));
+        let response = ui.interact(close, ui.id().with("close-lyrics"), Sense::click());
+        ui.painter().text(
+            close.center(),
+            Align2::CENTER_CENTER,
+            "×",
+            FontId::proportional(24.0),
+            if response.hovered() {
+                ACC
+            } else {
+                Color32::from_gray(148)
+            },
+        );
+        if response.clicked() {
+            *open = false;
+        }
     }
     let c = Color32::from_rgb(color[0], color[1], color[2]);
-    let font = FontId::new(28.0, FontFamily::Name("bold".into()));
-    let current_text = art::shorten(text, ((r.width() - 50.0) / 28.0) as usize);
-    let point = pos2(r.center().x, r.center().y - 12.0);
-    ui.painter().text(
-        point + vec2(1.0, 2.0),
-        Align2::CENTER_CENTER,
-        &current_text,
-        font.clone(),
-        Color32::BLACK,
-    );
-    ui.painter()
-        .text(point, Align2::CENTER_CENTER, current_text, font, c);
+    let size = ((r.width() - 55.) / text.chars().count().max(1) as f32).clamp(16., 29.);
+    let font = FontId::new(size, FontFamily::Name("bold".into()));
+    let display = art::shorten(text, ((r.width() - 48.) / size) as usize);
+    let point = pos2(r.center().x, r.center().y - 12.);
+    let split = current.and_then(|i| lines.sung(i, time));
+    let galley = ui.painter().layout_job(line_job(
+        &display,
+        split,
+        font,
+        c,
+        Color32::from_gray(190),
+        f32::INFINITY,
+    ));
+    let start = point - galley.size() * 0.5;
+    let paint = ui.painter();
+    for offset in [vec2(1., 2.), vec2(-1., 0.), vec2(0., -1.)] {
+        paint.galley_with_override_text_color(
+            start + offset,
+            galley.clone(),
+            Color32::from_black_alpha(190),
+        );
+    }
+    paint.galley(start, galley, c);
     ui.painter().text(
         pos2(r.center().x, r.center().y + 25.0),
         Align2::CENTER_CENTER,
@@ -286,13 +408,7 @@ fn floating_content(
     );
 }
 
-pub fn floating(
-    ctx: &Context,
-    lines: &[(f32, String)],
-    time: f32,
-    color: [u8; 3],
-    open: &mut bool,
-) {
+pub fn floating(ctx: &Context, lines: &Sheet, time: f32, color: [u8; 3], open: &mut bool) {
     if !*open {
         return;
     }
@@ -322,7 +438,13 @@ pub fn floating(
                 CentralPanel::default()
                     .frame(
                         Frame::new()
-                            .fill(Color32::from_black_alpha(195))
+                            .fill(Color32::from_black_alpha(
+                                if ctx.input(|i| i.pointer.hover_pos().is_some()) {
+                                    195
+                                } else {
+                                    75
+                                },
+                            ))
                             .corner_radius(14)
                             .inner_margin(10),
                     )
@@ -397,12 +519,10 @@ fn draw_text(
     image: &mut RgbaImage,
     font: &FontArc,
     text: &str,
-    x: f32,
-    y: f32,
+    (x, y): (f32, f32),
     size: f32,
     color: [u8; 3],
-    width: f32,
-    max_lines: usize,
+    (width, max_lines): (f32, usize),
 ) {
     let scaled = font.as_scaled(size);
     let start = x;
@@ -448,7 +568,7 @@ fn draw_text(
     }
 }
 
-pub fn poster(_ctx: &Context, _art: &Art, t: &Track, line: &str) -> Result<(), String> {
+pub fn save_poster(t: &Track, output: &RgbaImage) -> Result<bool, String> {
     let filename: String = t
         .title
         .chars()
@@ -466,8 +586,14 @@ pub fn poster(_ctx: &Context, _art: &Art, t: &Track, line: &str) -> Result<(), S
         .set_file_name(format!("{} · 声屿音乐.png", filename))
         .save_file()
     else {
-        return Ok(());
+        return Ok(false);
     };
+    output
+        .save_with_format(path.with_extension("png"), image::ImageFormat::Png)
+        .map_err(|e| format!("保存海报失败 · {e}"))?;
+    Ok(true)
+}
+pub fn make_poster(t: &Track, line: &str, theme: usize) -> Result<RgbaImage, String> {
     let font = poster_font()?;
     let cover = poster_cover(t)?
         .resize_to_fill(1000, 1000, imageops::FilterType::Lanczos3)
@@ -475,14 +601,19 @@ pub fn poster(_ctx: &Context, _art: &Art, t: &Track, line: &str) -> Result<(), S
     let tiny = imageops::resize(&cover, 1, 1, imageops::FilterType::Triangle);
     let tone = tiny.get_pixel(0, 0);
     let mut output = RgbaImage::new(1200, 1640);
+    let paper = theme == 2;
+    let (bg, tint, strength) = match theme {
+        1 => ([4u8, 13, 25], [22u8, 88, 130], 0.51),
+        2 => ([237, 230, 216], [18, 16, 14], 0.85),
+        3 => ([33, 8, 17], [138, 67, 53], 0.5),
+        _ => ([12, 15, 18], [tone[0], tone[1], tone[2]], 0.24),
+    };
+    let ink = if paper { [35, 29, 24] } else { [250, 248, 242] };
+    let sub = if paper { [90, 76, 64] } else { [198, 196, 191] };
     for y in 0..1640 {
-        let fade = 0.24 * (1.0 - y as f32 / 2100.0);
-        let col = Rgba([
-            (12.0 + tone[0] as f32 * fade) as u8,
-            (15.0 + tone[1] as f32 * fade) as u8,
-            (18.0 + tone[2] as f32 * fade) as u8,
-            255,
-        ]);
+        let fade = strength * (1.0 - y as f32 / 2100.0);
+        let component = |i: usize| (bg[i] as f32 + tint[i] as f32 * fade) as u8;
+        let col = Rgba([component(0), component(1), component(2), 255]);
         for x in 0..1200 {
             output.put_pixel(x, y, col);
         }
@@ -492,35 +623,29 @@ pub fn poster(_ctx: &Context, _art: &Art, t: &Track, line: &str) -> Result<(), S
         &mut output,
         &font,
         &t.title,
-        100.0,
-        1150.0,
+        (100.0, 1150.0),
         52.0,
-        [250, 248, 242],
-        1000.0,
-        1,
+        ink,
+        (1000.0, 1),
     );
     draw_text(
         &mut output,
         &font,
         &format!("{}  /  {}", t.artist, t.album),
-        100.0,
-        1230.0,
+        (100.0, 1230.0),
         27.0,
-        [184, 181, 177],
-        1000.0,
-        1,
+        sub,
+        (1000.0, 1),
     );
     if !line.trim().is_empty() {
         draw_text(
             &mut output,
             &font,
             line.trim(),
-            100.0,
-            1340.0,
+            (100.0, 1340.0),
             35.0,
-            [235, 228, 218],
-            1000.0,
-            2,
+            ink,
+            (1000.0, 2),
         );
     }
     for x in 100..1100 {
@@ -530,28 +655,21 @@ pub fn poster(_ctx: &Context, _art: &Art, t: &Track, line: &str) -> Result<(), S
         &mut output,
         &font,
         "声屿音乐",
-        100.0,
-        1542.0,
+        (100.0, 1542.0),
         25.0,
-        [255, 113, 85],
-        500.0,
-        1,
+        if paper { [172, 57, 38] } else { [255, 133, 98] },
+        (500.0, 1),
     );
     draw_text(
         &mut output,
         &font,
         "SHENGYU MUSIC",
-        833.0,
-        1546.0,
+        (833.0, 1546.0),
         18.0,
-        [153, 153, 153],
-        300.0,
-        1,
+        sub,
+        (300.0, 1),
     );
-    let path = path.with_extension("png");
-    output
-        .save_with_format(&path, image::ImageFormat::Png)
-        .map_err(|e| format!("保存海报失败：{e}"))
+    Ok(output)
 }
 
 #[cfg(test)]

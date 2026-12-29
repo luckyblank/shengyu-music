@@ -1,6 +1,11 @@
 use crate::library::Track;
 use eframe::egui::*;
-use std::{collections::HashMap, path::PathBuf};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    sync::mpsc::{channel, Receiver, TryRecvError},
+};
 
 pub const ACC: Color32 = Color32::from_rgb(255, 99, 72);
 pub const WHITE: Color32 = Color32::WHITE;
@@ -87,13 +92,85 @@ pub fn fonts(ctx: &Context) {
     ctx.set_fonts(defs)
 }
 
+const COVER_CACHE: usize = 96;
+const COVER_WORKERS: usize = 2;
+
+#[derive(Default)]
+struct Covers {
+    visible: RefCell<HashSet<PathBuf>>,
+    entries: HashMap<PathBuf, (u64, Option<TextureHandle>)>,
+    pending: Vec<(PathBuf, Receiver<Option<image::RgbaImage>>)>,
+    frame: u64,
+}
+fn thumbnail(path: &Path) -> Option<image::RgbaImage> {
+    let mut reader = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_height = Some(6000);
+    limits.max_image_width = Some(6000);
+    limits.max_alloc = Some(96 * 1024 * 1024);
+    reader.limits(limits);
+    Some(reader.decode().ok()?.thumbnail(480, 480).into_rgba8())
+}
+impl Covers {
+    fn get(&self, path: &Path) -> Option<&TextureHandle> {
+        self.visible.borrow_mut().insert(path.to_owned());
+        self.entries.get(path)?.1.as_ref()
+    }
+    // Drain just the covers requested by the last frame. No disk reads or
+    // image decoding on the UI thread and no fixed "first N tracks" limit.
+    fn poll(&mut self, ctx: &Context) {
+        self.frame = self.frame.wrapping_add(1);
+        for i in (0..self.pending.len()).rev() {
+            let pixels = match self.pending[i].1.try_recv() {
+                Ok(data) => data,
+                Err(TryRecvError::Empty) => continue,
+                Err(TryRecvError::Disconnected) => None,
+            };
+            let (path, _) = self.pending.swap_remove(i);
+            let texture = pixels.as_ref().map(|im| rgba(ctx, "cover", im));
+            self.entries.insert(path, (self.frame, texture));
+        }
+        for path in self.visible.get_mut().drain() {
+            if let Some(entry) = self.entries.get_mut(&path) {
+                entry.0 = self.frame;
+                continue;
+            }
+            if self.pending.len() >= COVER_WORKERS || self.pending.iter().any(|(p, _)| p == &path) {
+                continue;
+            }
+            let (tx, rx) = channel();
+            let file = path.clone();
+            let repaint = ctx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(thumbnail(&file));
+                repaint.request_repaint();
+            });
+            self.pending.push((path, rx));
+        }
+        while self.entries.len() > COVER_CACHE {
+            let Some(path) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.0)
+                .map(|(p, _)| p.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&path);
+        }
+    }
+}
+
 pub struct Art {
     pub mercury: TextureHandle,
     pub cinema: TextureHandle,
     pub sleeves: Vec<TextureHandle>,
     pub logo: TextureHandle,
     icons: HashMap<String, TextureHandle>,
-    covers: HashMap<PathBuf, TextureHandle>,
+    covers: Covers,
 }
 fn rgba(ctx: &Context, name: &str, im: &image::RgbaImage) -> TextureHandle {
     ctx.load_texture(
@@ -168,29 +245,11 @@ impl Art {
             cinema: load("cinema", art!("cinema.png")),
             sleeves,
             icons,
-            covers: HashMap::new(),
+            covers: Covers::default(),
         }
     }
-    pub fn hydrate(&mut self, ctx: &Context, tracks: &[Track]) {
-        for path in tracks.iter().filter_map(|t| t.cover.as_ref()) {
-            if self.covers.contains_key(path) || self.covers.len() > 250 {
-                continue;
-            }
-            if let Ok(mut r) = image::ImageReader::open(path).and_then(|r| r.with_guessed_format())
-            {
-                let mut limits = image::Limits::default();
-                limits.max_image_height = Some(6000);
-                limits.max_image_width = Some(6000);
-                limits.max_alloc = Some(96 * 1024 * 1024);
-                r.limits(limits);
-                if let Ok(i) = r.decode() {
-                    self.covers.insert(
-                        path.clone(),
-                        rgba(ctx, "local", &i.thumbnail(480, 480).into_rgba8()),
-                    );
-                }
-            }
-        }
+    pub fn poll_images(&mut self, ctx: &Context) {
+        self.covers.poll(ctx)
     }
     pub fn texture(&self, t: &Track) -> &TextureHandle {
         t.cover
@@ -208,7 +267,7 @@ impl Art {
             );
         }
     }
-    pub fn ib(&self, ui: &Ui, k: &str, x: f32, y: f32, s: f32, c: Color32, tip: &str) -> bool {
+    pub fn ib(&self, ui: &Ui, k: &str, (x, y): (f32, f32), s: f32, c: Color32, tip: &str) -> bool {
         let resp = hit(ui, area(x - 15., y - 15., 30., 30.));
         self.icon(ui, k, x, y, s, if resp.hovered() { ACC } else { c });
         resp.on_hover_text(tip).clicked()
@@ -336,4 +395,36 @@ pub fn shorten(s: &str, n: usize) -> String {
 pub fn timestamp(secs: f32) -> String {
     let n = secs as usize;
     format!("{:02}:{:02}", n / 60, n % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_cover_requested_after_cache_saturation_replaces_a_cold_entry() {
+        let ctx = Context::default();
+        let mut covers = Covers::default();
+        for i in 0..COVER_CACHE {
+            covers.entries.insert(format!("old-{i}").into(), (0, None));
+        }
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("设计稿/声屿音乐-夜航版/assets/icon.png");
+        assert!(covers.get(&path).is_none());
+        covers.poll(&ctx);
+        assert_eq!(covers.pending.len(), 1);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        while !covers.pending.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            covers.poll(&ctx);
+            assert!(std::time::Instant::now() < deadline);
+        }
+        assert!(covers.get(&path).is_some());
+        assert_eq!(covers.entries.len(), COVER_CACHE);
+        for i in 0..100 {
+            covers.get(Path::new(&format!("missing-{i}")));
+        }
+        covers.poll(&ctx);
+        assert_eq!(covers.pending.len(), COVER_WORKERS);
+        assert!(covers.get(&path).is_some())
+    }
 }

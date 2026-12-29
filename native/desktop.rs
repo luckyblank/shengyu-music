@@ -5,6 +5,7 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Toggle,
+    Stop,
     Next,
     Previous,
     Show,
@@ -30,7 +31,10 @@ impl Desktop {
 }
 
 #[cfg(target_os = "windows")]
-pub use platform::Desktop;
+pub use platform::{wake, Desktop};
+
+#[cfg(not(target_os = "windows"))]
+pub fn wake(_hwnd: isize, _pid: u32) {}
 
 #[cfg(target_os = "windows")]
 mod platform {
@@ -83,6 +87,23 @@ mod platform {
     const SUBCLASS_ID: usize = 0x5348_454e;
     const TRAY_ID: u32 = 1;
     const TRAY_MESSAGE: u32 = WM_APP + 41;
+    const WAKE_MESSAGE: u32 = WM_APP + 42;
+    pub fn wake(hwnd: isize, pid: u32) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            AllowSetForegroundWindow, GetWindowThreadProcessId,
+        };
+        let mut owner = 0;
+        if hwnd == 0 || pid == 0 {
+            return;
+        }
+        unsafe {
+            GetWindowThreadProcessId(window(hwnd), Some(&mut owner));
+            if owner == pid {
+                let _ = AllowSetForegroundWindow(pid);
+                let _ = PostMessageW(window(hwnd), WAKE_MESSAGE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
     const NIN_SELECT: u32 = 0x400;
     const NIN_KEYSELECT: u32 = 0x401;
     const THBN_CLICKED: usize = 0x1800;
@@ -113,7 +134,7 @@ mod platform {
                         IsWindowVisible, ShowWindowAsync, SW_SHOW,
                     };
                     unsafe {
-                        if !IsWindowVisible(window(handle)).as_bool() {
+                        if action == Action::Quit || !IsWindowVisible(window(handle)).as_bool() {
                             let _ = ShowWindowAsync(window(handle), SW_SHOW);
                         }
                     }
@@ -471,6 +492,34 @@ mod platform {
             shared.taskbar_created.store(true, Ordering::Relaxed);
         } else if shared.explorer_message != 0 && message == shared.explorer_message {
             shared.tray_created.store(true, Ordering::Relaxed);
+        } else if message == windows::Win32::UI::WindowsAndMessaging::WM_CLOSE
+            || message == WAKE_MESSAGE
+        {
+            use windows::Win32::Graphics::Gdi::InvalidateRect;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                IsIconic, ShowWindow, SW_RESTORE, SW_SHOW,
+            };
+            let action = if message == WAKE_MESSAGE {
+                Action::Show
+            } else {
+                Action::Quit
+            };
+            shared.push(action);
+            // This runs in our own window procedure. A hidden viewport can
+            // stop receiving redraws, so restore it before waiting on egui.
+            let _ = ShowWindow(
+                hwnd,
+                if IsIconic(hwnd).as_bool() {
+                    SW_RESTORE
+                } else {
+                    SW_SHOW
+                },
+            );
+            if message == WAKE_MESSAGE {
+                let _ = SetForegroundWindow(hwnd);
+            }
+            let _ = InvalidateRect(hwnd, None, false);
+            return LRESULT(0);
         } else if message == TRAY_MESSAGE {
             match (lparam.0 as u32) & 0xffff {
                 NIN_SELECT | NIN_KEYSELECT | WM_LBUTTONDBLCLK => shared.push(Action::Show),
@@ -496,7 +545,8 @@ mod platform {
                 11 => Some(Action::Next),
                 12 => Some(Action::Previous),
                 14 => Some(Action::Toggle),
-                13 | 47 if playing => Some(Action::Toggle),
+                13 => Some(Action::Stop),
+                47 if playing => Some(Action::Toggle),
                 46 if !playing => Some(Action::Toggle),
                 _ => None,
             };
@@ -589,7 +639,7 @@ mod platform {
         let _ = controls.SetIsPauseEnabled(true);
         let _ = controls.SetIsNextEnabled(true);
         let _ = controls.SetIsPreviousEnabled(true);
-        let _ = controls.SetIsStopEnabled(false);
+        let _ = controls.SetIsStopEnabled(true);
         let _ = controls.SetIsEnabled(true);
         let state = Arc::clone(shared);
         let token = controls
@@ -599,6 +649,7 @@ mod platform {
                         if let Ok(button) = args.Button() {
                             let playing = state.playing.load(Ordering::Relaxed);
                             let action = match button {
+                                SystemMediaTransportControlsButton::Stop => Some(Action::Stop),
                                 SystemMediaTransportControlsButton::Next => Some(Action::Next),
                                 SystemMediaTransportControlsButton::Previous => {
                                     Some(Action::Previous)

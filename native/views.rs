@@ -7,10 +7,10 @@ pub struct View<'a> {
     pub art: &'a Art,
     pub p: Palette,
 }
-fn key(i: usize) -> String {
+pub(crate) fn key(i: usize) -> String {
     format!("editor-{i}")
 }
-const PICKS: [(usize, &str, &str); 12] = [
+pub(crate) const PICKS: [(usize, &str, &str); 12] = [
     (1, "落日收藏家", "陈粒 · 莫文蔚"),
     (0, "追浪的人", "许巍 · 朴树"),
     (6, "把周末还给自己", "陈粒 · 房东的猫"),
@@ -24,7 +24,7 @@ const PICKS: [(usize, &str, &str); 12] = [
     (11, "旧日放映厅", "莫文蔚 · 郭顶"),
     (7, "一个人的午后", "陈粒 · 毛不易"),
 ];
-const MIX: [[usize; 4]; 12] = [
+pub(crate) const MIX: [[usize; 4]; 12] = [
     [7, 10, 2, 4],
     [3, 1, 11, 6],
     [2, 4, 5, 8],
@@ -39,7 +39,7 @@ const MIX: [[usize; 4]; 12] = [
     [2, 5, 7, 4],
 ];
 // Each scene highlights a different set of six hand-picked lists.
-const SCENES: [[usize; 6]; 7] = [
+pub(crate) const SCENES: [[usize; 6]; 7] = [
     [0, 1, 2, 3, 4, 5],
     [2, 0, 8, 11, 10, 3],
     [8, 11, 5, 0, 2, 10],
@@ -53,19 +53,73 @@ impl View<'_> {
         let p = self.p;
         match self.app.page {
             Page::Mv => {
+                let id = self.app.current().id.clone();
+                let pos = self.app.position();
+                let scene = self.app.discovery.mv_scene;
                 effects::visual(
                     self.ui,
                     self.art,
                     self.app.current(),
                     self.app.audio.spectrum(),
-                    self.app.position(),
+                    pos,
+                    scene,
                 );
+                let ui = &*self.ui;
+                for (i, title) in effects::SCENES.iter().enumerate() {
+                    let active = scene == i;
+                    if pill(
+                        ui,
+                        area(50. + i as f32 * 121., 34., 112., 37.),
+                        title,
+                        Color32::from_white_alpha(if active { 38 } else { 9 }),
+                        if active { WHITE } else { rgb(0xbbc2cb) },
+                    ) {
+                        self.app.discovery.mv_scene = i;
+                    }
+                }
+                let at = self.app.lyric_time();
+                if let Some(n) = self.app.lyrics.current(at) {
+                    let lyric = &self.app.lyrics[n].1;
+                    let r = area(220., 761., 1000., 64.);
+                    middle(ui, r, &shorten(lyric, 40), 25., WHITE);
+                    if hit(ui, r).clicked() {
+                        self.app.show(Panel::Lyrics)
+                    }
+                }
+                if self.art.ib(
+                    ui,
+                    "heart",
+                    (854., 612.),
+                    23.,
+                    if self.app.s.liked.contains(&id) {
+                        ACC
+                    } else {
+                        WHITE
+                    },
+                    "喜欢",
+                ) {
+                    self.app.like(&id)
+                }
                 if self
                     .art
-                    .ib(self.ui, "close", 1397., 38., 24., WHITE, "关闭全屏频谱")
+                    .ib(ui, "lyrics", (911., 612.), 23., WHITE, "同步歌词")
                 {
+                    self.app.show(Panel::Lyrics)
+                }
+                if self
+                    .art
+                    .ib(ui, "more", (968., 612.), 23., WHITE, "歌曲操作")
+                {
+                    self.app.target = id;
+                    self.app.show(Panel::Menu)
+                }
+                if self.art.ib(ui, "close", (1390., 47.), 24., WHITE, "返回") {
                     self.app.back()
                 }
+                let saved = self.p;
+                self.p = Palette::new(false);
+                self.player(mini);
+                self.p = saved;
                 return;
             }
             Page::Now => self.now(),
@@ -75,6 +129,7 @@ impl View<'_> {
                     Page::Home => self.home(),
                     Page::Daily => self.daily(),
                     Page::Radio => self.radio(),
+                    Page::Search => self.search_page(),
                     Page::Time => {
                         if let Some(ids) = stats::time_machine(
                             self.ui,
@@ -83,14 +138,23 @@ impl View<'_> {
                             &self.app.s,
                             &mut self.app.day,
                         ) {
-                            self.app.list(ids, 0)
+                            self.app.play_set(ids)
                         }
                     }
                     Page::Report => {
-                        if let Some(ids) =
-                            stats::report(self.ui, self.art, p, &self.app.s, &mut self.app.range)
-                        {
-                            self.app.list(ids, 0)
+                        match stats::report(
+                            self.ui,
+                            self.art,
+                            p,
+                            &self.app.s,
+                            &mut self.app.range,
+                            &mut self.app.discovery.report_tab,
+                        ) {
+                            Some(stats::ReportAction::Play(ids)) => self.app.play_set(ids),
+                            Some(stats::ReportAction::Artist(name)) => {
+                                self.app.open_group(name, true)
+                            }
+                            None => {}
                         }
                     }
                     Page::Settings => preferences::settings(self.ui, self.art, p, self.app),
@@ -125,7 +189,7 @@ impl View<'_> {
             (Page::Liked, "heart", "我喜欢", 387.),
             (Page::Recent, "clock", "最近播放", 432.),
             (Page::Time, "rewind", "时光机", 477.),
-            (Page::Library, "folder", "本地音乐", 522.),
+            (Page::Library, "folder", "音乐库", 522.),
             (Page::Report, "equalizer", "听歌报告", 567.),
             (Page::Settings, "settings", "设置", 836.),
         ] {
@@ -153,7 +217,7 @@ impl View<'_> {
                     .s
                     .tracks
                     .iter()
-                    .filter(|t| t.path.is_some())
+                    .filter(|t| t.path.is_some() && !t.missing)
                     .count(),
                 _ => 0,
             };
@@ -167,10 +231,13 @@ impl View<'_> {
                 )
             }
             if b.clicked() {
-                self.app.go(pg)
+                self.app.go(pg);
+                if pg == Page::Charts && self.app.discovery.local_chart == 0 {
+                    self.app.request(Some(self.app.chart))
+                }
             }
         }
-        if a.ib(ui, "plus", 182., 631., 18., p.grey, "创建歌单") {
+        if a.ib(ui, "plus", (182., 631.), 18., p.grey, "创建歌单") {
             self.app.target.clear();
             self.app.editing.clear();
             self.app.show(Panel::New)
@@ -188,18 +255,18 @@ impl View<'_> {
                 ui.data_mut(|d| d.insert_temp(Id::new("pl-scroll"), first));
             }
         }
-        if count == 0 {
-            if pill(
+        if count == 0
+            && pill(
                 ui,
                 area(24., 663., 167., 37.),
                 "＋  创建我的歌单",
                 p.raised,
                 p.grey,
-            ) {
-                self.app.target.clear();
-                self.app.editing.clear();
-                self.app.show(Panel::New)
-            }
+            )
+        {
+            self.app.target.clear();
+            self.app.editing.clear();
+            self.app.show(Panel::New)
         }
         for i in first..(first + 3).min(count) {
             let row = &self.app.s.playlists[i];
@@ -225,6 +292,14 @@ impl View<'_> {
                 14.,
                 if on { ACC } else { p.grey },
             );
+            if b.hovered() && !row.ids.is_empty() {
+                let play = area(166., y - 15., 30., 30.);
+                a.icon(ui, "play", 181., y, 16., ACC);
+                if b.clicked() && ui.rect_contains_pointer(play) {
+                    self.app.play_set(row.ids.clone());
+                    continue;
+                }
+            }
             if b.clicked() {
                 self.app.playlist = i;
                 self.app.go(Page::Playlist)
@@ -232,7 +307,7 @@ impl View<'_> {
         }
     }
     fn header(&mut self, hide: &mut bool) {
-        let ui = &*self.ui;
+        let ui = &mut *self.ui;
         let art = self.art;
         let p = self.p;
         let col = if self.app.page == Page::Home {
@@ -240,14 +315,27 @@ impl View<'_> {
         } else {
             p.grey
         };
-        if art.ib(ui, "chevron-left", 268., 38., 20., col, "返回") {
+        if art.ib(ui, "chevron-left", (268., 38.), 20., col, "返回") {
             self.app.back()
         }
-        if art.ib(ui, "chevron-right", 307., 38., 20., col, "前进") {
+        if art.ib(ui, "chevron-right", (307., 38.), 20., col, "前进") {
             self.app.forward()
         }
-        let bar = area(345., 18., 392., 40.);
-        let b = hit(ui, bar);
+        let opened = self.app.panel == Panel::Search;
+        let expansion =
+            ui.ctx()
+                .animate_bool_with_time(Id::new("header-search-motion"), opened, 0.2);
+        let bar = area(345., 18., 392. + 128. * expansion, 40.);
+        if opened {
+            ui.painter().rect_stroke(
+                bar.expand(3.),
+                23,
+                Stroke::new(4f32, ACC.gamma_multiply(0.22)),
+                StrokeKind::Inside,
+            );
+            ui.painter()
+                .rect_stroke(bar, 20, Stroke::new(1f32, ACC), StrokeKind::Inside);
+        }
         rect(
             ui,
             bar,
@@ -259,24 +347,48 @@ impl View<'_> {
             },
         );
         art.icon(ui, "search", 372., 38., 19., col);
-        label(
-            ui,
-            391.,
-            38.,
-            if self.app.page == Page::Search && !self.app.query.is_empty() {
-                shorten(&self.app.query, 17)
-            } else {
-                "搜索歌曲、歌手、专辑或歌单".into()
-            },
-            14.,
-            col,
-        );
-        label(ui, 676., 38., "Ctrl K", 12., col);
-        if b.clicked() {
-            self.app.open_search()
+        if opened {
+            let edit = area(390., 22., bar.width() - 110., 32.);
+            self.app.query_input(ui, Some((edit, col)));
+            let esc = area(bar.right() - 58., 25., 44., 26.);
+            let dismiss = ui
+                .interact(esc, ui.id().with("search-dismiss"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            rect(
+                ui,
+                esc,
+                9,
+                Color32::from_white_alpha(if dismiss.hovered() { 43 } else { 19 }),
+            );
+            middle(ui, esc, "Esc", 13., col);
+            if dismiss.on_hover_text("关闭搜索").clicked() {
+                self.app.panel = Panel::None
+            }
+        } else {
+            label(
+                ui,
+                391.,
+                38.,
+                if self.app.page == Page::Search && !self.app.query.is_empty() {
+                    shorten(&self.app.query, 17)
+                } else {
+                    "搜索歌曲、歌手、专辑或歌单".into()
+                },
+                14.,
+                col,
+            );
+            label(ui, bar.right() - 61., 38., "Ctrl K", 12., col);
+            // Preserve pointer capture while the search field changes width.
+            if ui
+                .interact(bar, ui.id().with("search-open"), Sense::click())
+                .on_hover_cursor(CursorIcon::Text)
+                .clicked()
+            {
+                self.app.open_search()
+            }
         }
         let grip = ui.interact(
-            area(750., 3., 300., 64.),
+            area(bar.right() + 12., 3., (1030. - bar.right()).max(80.), 64.),
             Id::new("grip"),
             Sense::click_and_drag(),
         );
@@ -306,20 +418,17 @@ impl View<'_> {
         if art.ib(
             ui,
             "eye-off",
-            1193.,
-            38.,
+            (1193., 38.),
             18.,
             if self.app.s.private { ACC } else { col },
             "私密收听",
         ) {
-            self.app.s.private = !self.app.s.private;
-            self.app.changed()
+            self.app.set_private(!self.app.s.private)
         }
         if art.ib(
             ui,
             if self.app.s.light { "moon" } else { "sun" },
-            1233.,
-            38.,
+            (1233., 38.),
             20.,
             col,
             "切换亮暗主题",
@@ -327,16 +436,16 @@ impl View<'_> {
             self.app.s.light = !self.app.s.light;
             self.app.changed()
         }
-        if art.ib(ui, "chevron-down", 1276., 38., 18., col, "隐藏到托盘") {
+        if art.ib(ui, "chevron-down", (1276., 38.), 18., col, "隐藏到托盘") {
             *hide = true
         }
-        if art.ib(ui, "minimize", 1316., 38., 17., col, "最小化") {
+        if art.ib(ui, "minimize", (1316., 38.), 17., col, "最小化") {
             ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true))
         }
-        if art.ib(ui, "maximize", 1356., 38., 17., col, "最大化或还原") {
+        if art.ib(ui, "maximize", (1356., 38.), 17., col, "最大化或还原") {
             maximize()
         }
-        if art.ib(ui, "close", 1396., 38., 19., col, "退出") {
+        if art.ib(ui, "close", (1396., 38.), 19., col, "退出") {
             ui.ctx().send_viewport_cmd(ViewportCommand::Close)
         }
     }
@@ -360,8 +469,7 @@ impl View<'_> {
         if art.ib(
             ui,
             "heart",
-            301.,
-            916.,
+            (301., 916.),
             21.,
             if self.app.s.liked.contains(&t.id) {
                 ACC
@@ -372,17 +480,45 @@ impl View<'_> {
         ) {
             self.app.like(&t.id)
         }
-        if art.ib(ui, "more", 342., 916., 22., p.grey, "歌曲菜单") {
+        if art.ib(ui, "more", (342., 916.), 22., p.grey, "歌曲菜单") {
             self.app.target = t.id.clone();
             self.app.show(Panel::Menu)
+        }
+        if let Some(id) = self.app.playback.loading() {
+            if let Some(next) = self.app.track(id) {
+                label(
+                    ui,
+                    375.,
+                    905.,
+                    format!("加载中 · {}", shorten(&next.title, 8)),
+                    13.,
+                    ACC,
+                )
+            }
+            if pill(ui, area(373., 919., 64., 24.), "取消", p.raised, p.grey) {
+                self.app.toggle()
+            }
+        } else if let Some((id, error)) = self.app.playback.failed.clone() {
+            let r = area(381., 893., 103., 31.);
+            rect(ui, r, 14, p.raised);
+            middle(ui, r, "播放失败 · 重试", 12., ACC);
+            if hit(ui, r).on_hover_text(error).clicked() {
+                self.app.retry_track(&id)
+            }
+        } else if self.app.playback.buffering() {
+            label(ui, 383., 906., "正在缓冲…", 13., p.grey)
+        } else if self.app.audio.playing() {
+            for (i, v) in self.app.audio.spectrum().iter().step_by(2).enumerate() {
+                let h = (*v * 29.).clamp(2., 28.);
+                rect(ui, area(395. + i as f32 * 4., 917. - h / 2., 2., h), 1, ACC);
+            }
         }
         let mode = self.app.s.mode;
         let modes = ["顺序播放", "列表循环", "单曲循环", "随机播放"];
         if art.ib(
             ui,
             ["arrow", "repeat", "repeat-one", "shuffle"][mode],
-            605.,
-            906.,
+            (605., 906.),
             20.,
             p.grey,
             modes[mode],
@@ -393,14 +529,33 @@ impl View<'_> {
         }
         self.transport(720., 906.);
         let ui = &*self.ui;
-        if art.ib(ui, "equalizer", 835., 906., 19., p.grey, "全屏频谱") {
-            self.app.go(Page::Mv)
+        if art.ib(
+            ui,
+            "equalizer",
+            (835., 906.),
+            19.,
+            if self.app.page == Page::Mv {
+                ACC
+            } else {
+                p.grey
+            },
+            "全屏频谱",
+        ) {
+            if self.app.page == Page::Mv {
+                self.app.back()
+            } else {
+                self.app.go(Page::Mv)
+            }
         }
         if t.id.starts_with("cnr-") {
             middle(
                 ui,
                 area(520., 931., 400., 17.),
-                "LIVE   ·   正在收听电台",
+                if self.app.audio.playing() {
+                    "LIVE   ·   正在收听电台"
+                } else {
+                    "LIVE   ·   直播已暂停"
+                },
                 12.,
                 ACC,
             )
@@ -415,13 +570,12 @@ impl View<'_> {
         }
         if art.ib(
             ui,
-            if self.app.muted {
+            if self.app.s.muted {
                 "volume-mute"
             } else {
                 "volume"
             },
-            1111.,
-            916.,
+            (1111., 916.),
             20.,
             p.grey,
             "静音",
@@ -433,7 +587,7 @@ impl View<'_> {
             1133.,
             916.,
             85.,
-            if self.app.muted {
+            if self.app.s.muted {
                 0.
             } else {
                 self.app.s.volume
@@ -449,7 +603,7 @@ impl View<'_> {
                 self.app.volume(self.app.s.volume + d.signum() * 0.05)
             }
         }
-        if art.ib(ui, "sliders", 1255., 916., 20., p.grey, "均衡器") {
+        if art.ib(ui, "sliders", (1255., 916.), 20., p.grey, "均衡器") {
             self.app.show(Panel::Eq)
         }
         let word = area(1283., 899., 35., 34.);
@@ -457,10 +611,10 @@ impl View<'_> {
         if hit(ui, word).clicked() {
             self.app.show(Panel::Lyrics)
         }
-        if art.ib(ui, "mini", 1347., 916., 19., p.grey, "迷你播放窗") {
+        if art.ib(ui, "mini", (1347., 916.), 19., p.grey, "迷你播放窗") {
             *mini = true
         }
-        if art.ib(ui, "queue", 1391., 916., 24., p.grey, "播放队列") {
+        if art.ib(ui, "queue", (1391., 916.), 24., p.grey, "播放队列") {
             self.app.show(Panel::Queue)
         }
         let badge = area(1398., 896., 25., 16.);
@@ -477,7 +631,7 @@ impl View<'_> {
         let ui = &*self.ui;
         if self
             .art
-            .ib(ui, "previous", x - 62., y, 23., self.p.ink, "上一首")
+            .ib(ui, "previous", (x - 62., y), 23., self.p.ink, "上一首")
         {
             self.app.advance(-1, false)
         }
@@ -489,7 +643,9 @@ impl View<'_> {
         );
         self.art.icon(
             ui,
-            if self.app.audio.playing() {
+            if self.app.playback.loading().is_some() {
+                "close"
+            } else if self.app.audio.playing() {
                 "pause"
             } else {
                 "play"
@@ -499,12 +655,26 @@ impl View<'_> {
             22.,
             WHITE,
         );
+        let ripple = Id::new("player-ripple");
+        let now = ui.input(|i| i.time);
         if b.clicked() {
+            ui.ctx().data_mut(|d| d.insert_temp(ripple, now));
             self.app.toggle()
+        }
+        if let Some(start) = ui.ctx().data(|d| d.get_temp::<f64>(ripple)) {
+            let t = ((now - start) / 0.42) as f32;
+            if (0.0..=1.0).contains(&t) {
+                ui.painter().circle_stroke(
+                    pos2(x, y),
+                    22. + t * 13.,
+                    Stroke::new(1.5f32, ACC.gamma_multiply(1. - t)),
+                );
+                ui.ctx().request_repaint()
+            }
         }
         if self
             .art
-            .ib(ui, "next", x + 62., y, 23., self.p.ink, "下一首")
+            .ib(ui, "next", (x + 62., y), 23., self.p.ink, "下一首")
         {
             self.app.advance(1, false)
         }
@@ -522,7 +692,7 @@ impl View<'_> {
         label(ui, 148., 80., shorten(&t.artist, 14), 14., self.p.grey);
         if self
             .art
-            .ib(ui, "restore", 510., 26., 21., self.p.ink, "返回主窗口")
+            .ib(ui, "restore", (510., 26.), 21., self.p.ink, "返回主窗口")
         {
             *show = true
         }
@@ -619,7 +789,11 @@ impl View<'_> {
             "script",
         );
         let track = key(idx);
-        let available = self.app.resolve(&track).is_some();
+        let available = self.app.playback_key(&track).is_some();
+        let loading = self.app.playback.loading() == Some(&track);
+        let selected =
+            available && self.app.s.current.as_ref() == self.app.playback_key(&track).as_ref();
+        let playing = selected && self.app.audio.playing();
         let Some(song) = self.app.track(&track).cloned() else {
             return;
         };
@@ -639,7 +813,11 @@ impl View<'_> {
         if pill(
             ui,
             r,
-            if available {
+            if loading {
+                "      取消加载"
+            } else if playing {
+                "      暂停播放"
+            } else if available {
                 "      立即播放"
             } else {
                 "      查看歌曲"
@@ -647,11 +825,23 @@ impl View<'_> {
             rgb(0xf65439),
             WHITE,
         ) {
-            self.app.list(vec![track.clone()], 0)
+            if loading || selected {
+                self.app.toggle()
+            } else {
+                self.app.list(vec![track.clone()], 0)
+            }
         }
         a.icon(
             ui,
-            if available { "play" } else { "disc" },
+            if loading {
+                "close"
+            } else if playing {
+                "pause"
+            } else if available {
+                "play"
+            } else {
+                "disc"
+            },
             311.,
             354.,
             17.,
@@ -664,8 +854,7 @@ impl View<'_> {
             if a.ib(
                 ui,
                 k,
-                x,
-                354.,
+                (x, 354.),
                 22.,
                 if i == 0 && self.app.s.liked.contains(&track) {
                     ACC
@@ -682,7 +871,7 @@ impl View<'_> {
                 }
             }
         }
-        if a.ib(ui, "chevron-left", 1213., 399., 22., WHITE, "上一张") {
+        if a.ib(ui, "chevron-left", (1213., 399.), 22., WHITE, "上一张") {
             self.app.feature = (feature + 3) % 4
         }
         label(
@@ -693,7 +882,7 @@ impl View<'_> {
             14.,
             WHITE,
         );
-        if a.ib(ui, "chevron-right", 1380., 399., 22., WHITE, "下一张") {
+        if a.ib(ui, "chevron-right", (1380., 399.), 22., WHITE, "下一张") {
             self.app.feature = (feature + 1) % 4
         }
         for (i, (n, t, sub)) in [
@@ -731,127 +920,15 @@ impl View<'_> {
                         self.app.go(Page::Daily)
                     }
                     _ => {
-                        self.app.chart = 1;
-                        self.app.board.clear();
+                        self.app.discovery.local_chart = 0;
+                        self.app.request(Some(1));
                         self.app.go(Page::Charts)
                     }
                 }
             }
         }
         line(ui, 258., 546., 1142., p.line);
-        bold(ui, 258., 587., "热门歌单", 23., p.ink);
-        self.scenes(377., 587.);
-        self.shelf(618.);
-    }
-    fn scenes(&mut self, x: f32, y: f32) {
-        let p = self.p;
-        for (i, tag) in ["全部", "放松", "治愈", "专注", "通勤", "夜晚", "运动"]
-            .iter()
-            .enumerate()
-        {
-            let (c, b) = if i == self.app.scene {
-                (ACC, Color32::from_rgba_unmultiplied(255, 103, 78, 30))
-            } else {
-                (p.faint, Color32::TRANSPARENT)
-            };
-            if pill(
-                self.ui,
-                area(x + i as f32 * 62., y - 16., 56., 32.),
-                tag,
-                b,
-                c,
-            ) {
-                self.app.scene = i;
-                self.app.offset = 0
-            }
-        }
-    }
-    fn shelf(&mut self, y: f32) {
-        let p = self.p;
-        let ui = &*self.ui;
-        for i in 0..6 {
-            let j = SCENES[self.app.scene][(i + self.app.seed as usize) % 6];
-            let (n, t, s) = PICKS[j];
-            let x = 258. + i as f32 * 193.6;
-            let b = hit(ui, area(x, y, 174., 232.));
-            self.art.tile(ui, n, area(x, y, 174., 174.));
-            bold(
-                ui,
-                x,
-                y + 196.,
-                t,
-                16.,
-                if b.hovered() { ACC } else { p.ink },
-            );
-            label(ui, x, y + 221., s, 13., p.faint);
-            if b.hovered() {
-                ui.painter()
-                    .circle_filled(pos2(x + 146., y + 146.), 18., WHITE);
-                self.art
-                    .icon(ui, "chevron-right", x + 146., y + 146., 20., rgb(0x191919))
-            }
-            if b.clicked() {
-                self.app.playlist = usize::MAX - j;
-                self.app.go(Page::Playlist)
-            }
-        }
-    }
-    fn daily(&mut self) {
-        let p = self.p;
-        let a = self.art;
-        let ui = &*self.ui;
-        bold(ui, 258., 105., "推荐", 30., p.ink);
-        if pill(ui, area(1282., 85., 116., 37.), "换一批", p.raised, p.grey) {
-            self.app.seed += 1
-        }
-        crop(
-            ui,
-            &a.cinema,
-            area(258., 138., 1142., 244.),
-            area(0., 0.025, 1., 0.224),
-            16,
-        );
-        label(
-            ui,
-            297.,
-            186.,
-            format!(
-                "每日推荐      ──      {}",
-                chrono::Local::now().format("%m / %d")
-            ),
-            14.,
-            rgb(0xffb692),
-        );
-        font(ui, 296., 241., "日落时，听见你", 40., WHITE, "serif");
-        let ids = self.app.daily();
-        label(
-            ui,
-            297.,
-            285.,
-            format!("从你的可播放曲库中选出 {} 首", ids.len()),
-            14.,
-            WHITE,
-        );
-        if pill(ui, area(296., 315., 126., 38.), "播放全部", ACC, WHITE) {
-            self.app.list(ids.clone(), 0)
-        }
-        bold(ui, 258., 415., "为你精选", 22., p.ink);
-        bold(ui, 258., 716., "今日歌曲", 21., p.ink);
-        for (i, id) in ids.iter().take(6).enumerate() {
-            let x = 258. + (i % 3) as f32 * 388.;
-            let y = 748. + (i / 3) as f32 * 57.;
-            if let Some(t) = self.app.track(id) {
-                photo(ui, a.texture(t), area(x, y, 44., 44.), 7);
-                bold(ui, x + 57., y + 10., shorten(&t.title, 14), 15., p.ink);
-                label(ui, x + 57., y + 33., shorten(&t.artist, 16), 13., p.faint);
-                label(ui, x + 291., y + 22., timestamp(t.duration), 13., p.faint)
-            }
-            if hit(ui, area(x, y, 354., 44.)).clicked() {
-                self.app.list(ids.clone(), i)
-            }
-        }
-        self.scenes(970., 415.);
-        self.shelf(447.);
+        self.discover_home();
     }
     fn radio(&mut self) {
         let ui = &*self.ui;
@@ -877,7 +954,21 @@ impl View<'_> {
             area(0., 0.36, 1., 0.28),
             16,
         );
-        font(ui, 297., 256., "城市夜航", 48., WHITE, "serif");
+        use chrono::Timelike;
+        let hour = chrono::Local::now().hour() as usize;
+        let featured = [0usize, 2, 5, 1, 0, 6, 3, 4, 2, 1, 0, 5][hour / 2];
+        let (code, name, _) = broadcast::STATIONS[featured];
+        let current = format!("cnr-{code}");
+        let active = self.app.s.current.as_ref() == Some(&current);
+        let loading = self.app.playback.loading() == Some(&current);
+        let caption = match hour {
+            5..=9 => "清晨第一声",
+            10..=13 => "午间留白",
+            14..=17 => "午后慢调",
+            18..=21 => "晚高峰之后",
+            _ => "城市夜航",
+        };
+        font(ui, 297., 256., caption, 48., WHITE, "serif");
         label(
             ui,
             299.,
@@ -890,7 +981,7 @@ impl View<'_> {
             ui,
             298.,
             308.,
-            "音乐之声  ·  中央广播电视总台",
+            format!("{name}  ·  中央广播电视总台"),
             16.,
             rgb(0xd4cfd1),
         );
@@ -901,11 +992,119 @@ impl View<'_> {
             })
             .map(|(id, _, _)| format!("cnr-{id}"))
             .collect();
-        if pill(ui, area(298., 353., 130., 40.), "立即收听", ACC, WHITE) {
-            self.app.list(vec!["cnr-zgzs".into()], 0)
+        let action = if loading {
+            "取消连接"
+        } else if active && self.app.audio.playing() {
+            "暂停收听"
+        } else {
+            "立即收听"
+        };
+        if pill(ui, area(298., 353., 130., 40.), action, ACC, WHITE) {
+            if active || loading {
+                self.app.toggle()
+            } else {
+                self.app.play(&current, 0.);
+            }
+        }
+        let liked = self.app.s.liked.contains(&current);
+        if art.ib(
+            ui,
+            "heart",
+            (465., 374.),
+            23.,
+            if liked { ACC } else { WHITE },
+            "收藏频道",
+        ) {
+            self.app.like(&current)
+        }
+        let preview = area(935., 174., 420., 244.);
+        rect(ui, preview, 15, Color32::from_black_alpha(125));
+        bold(ui, 963., 203., "分时推荐", 18., WHITE);
+        label(ui, 1175., 204., "按本地时间推荐频道", 13., rgb(0xd6d3d8));
+        for i in 0..3 {
+            let index = (hour / 2 + i) % 12;
+            let (code, name, genre) =
+                broadcast::STATIONS[[0, 2, 5, 1, 0, 6, 3, 4, 2, 1, 0, 5][index]];
+            let y = 256. + i as f32 * 58.;
+            let row = area(950., y - 23., 385., 46.);
+            let btn = hit(ui, row);
+            if btn.hovered() || i == 0 {
+                rect(ui, row, 10, Color32::from_white_alpha(24))
+            }
+            label(
+                ui,
+                968.,
+                y,
+                format!("{:02}:00", 2 * index),
+                15.,
+                if i == 0 { rgb(0xffaa88) } else { WHITE },
+            );
+            bold(ui, 1040., y, name, 16., WHITE);
+            label(ui, 1198., y, genre, 14., rgb(0xd3d2d2));
+            let id = format!("cnr-{code}");
+            let active = self.app.s.current.as_ref() == Some(&id);
+            art.icon(
+                ui,
+                if active && self.app.audio.playing() {
+                    "pause"
+                } else {
+                    "play"
+                },
+                1304.,
+                y,
+                17.,
+                WHITE,
+            );
+            if btn.clicked() {
+                if active {
+                    self.app.toggle()
+                } else {
+                    self.app.play(&id, 0.);
+                }
+            }
         }
         bold(ui, 258., 494., "直播频道", 22., p.ink);
-        label(ui, 1164., 495., "使用 FFmpeg 解码公开直播流", 13., p.faint);
+        for (i, name) in ["全部频道", "我的收藏", "最近收听"].iter().enumerate() {
+            let active = self.app.discovery.radio_tab == i;
+            if pill(
+                ui,
+                area(377. + i as f32 * 111., 477., 103., 34.),
+                name,
+                if active { p.raised } else { p.bg },
+                if active { ACC } else { p.grey },
+            ) {
+                self.app.discovery.radio_tab = i
+            }
+        }
+        let stations = match self.app.discovery.radio_tab {
+            1 => self
+                .app
+                .s
+                .liked
+                .iter()
+                .filter(|id| stations.contains(*id))
+                .cloned()
+                .collect(),
+            2 => self
+                .app
+                .s
+                .recent
+                .iter()
+                .filter(|id| stations.contains(*id))
+                .cloned()
+                .collect(),
+            _ => stations,
+        };
+        label(ui, 1136., 495., "直播内容以频道实际播出为准", 14., p.faint);
+        if stations.is_empty() {
+            middle(
+                ui,
+                area(258., 600., 1142., 105.),
+                "这里还没有频道，试试全部频道",
+                18.,
+                p.grey,
+            )
+        }
         for (i, id) in stations.iter().enumerate() {
             let x = 258. + (i % 4) as f32 * 290.;
             let y = 531. + (i / 4) as f32 * 164.;
@@ -923,10 +1122,54 @@ impl View<'_> {
                 );
                 label(ui, x + 226., y + 135., &t.album, 13., p.faint);
             }
-            rect(ui, area(x + 11., y + 11., 48., 22.), 6, rgb(0xef513d));
-            middle(ui, area(x + 11., y + 11., 48., 22.), "LIVE", 12., WHITE);
+            let loading = self.app.playback.loading() == Some(id);
+            let active = self.app.s.current.as_ref() == Some(id);
+            let flag = if loading {
+                "连接中"
+            } else if active && self.app.audio.playing() {
+                "收听中"
+            } else {
+                "LIVE"
+            };
+            let badge = area(x + 10., y + 10., 60., 24.);
+            rect(
+                ui,
+                badge,
+                7,
+                if loading {
+                    rgb(0xb27f23)
+                } else {
+                    rgb(0xef513d)
+                },
+            );
+            middle(ui, badge, flag, 12., WHITE);
+            let heart = area(x + 225., y + 7., 40., 40.);
+            ui.painter()
+                .circle_filled(heart.center(), 17., Color32::from_black_alpha(145));
+            art.icon(
+                ui,
+                "heart",
+                heart.center().x,
+                heart.center().y,
+                18.,
+                if self.app.s.liked.contains(id) {
+                    ACC
+                } else {
+                    WHITE
+                },
+            );
             if b.clicked() {
-                self.app.list(stations.clone(), i)
+                if ui.rect_contains_pointer(heart) {
+                    self.app.like(id)
+                } else if loading || active {
+                    self.app.toggle()
+                } else {
+                    self.app.list(stations.clone(), i)
+                }
+            }
+            if b.secondary_clicked() {
+                self.app.target = id.clone();
+                self.app.show(Panel::Menu)
             }
         }
     }
@@ -947,7 +1190,7 @@ impl View<'_> {
             0,
             Color32::from_rgba_unmultiplied(4, 17, 23, 195),
         );
-        if a.ib(ui, "chevron-down", 59., 45., 24., WHITE, "收起") {
+        if a.ib(ui, "chevron-down", (59., 45.), 24., WHITE, "收起") {
             self.app.back()
         }
         label(ui, 86., 45., "收起", 15., WHITE);
@@ -978,8 +1221,7 @@ impl View<'_> {
             if a.ib(
                 ui,
                 k,
-                857. + 57. * i as f32,
-                403.,
+                (857. + 57. * i as f32, 403.),
                 22.,
                 if i == 0 && self.app.s.liked.contains(&t.id) {
                     ACC
@@ -1048,8 +1290,21 @@ impl View<'_> {
         let pg = app.page;
         let custom = pg == Page::Playlist && app.playlist < app.s.playlists.len();
         let mix = usize::MAX - app.playlist;
-        let q = app.query.to_lowercase();
+        let local = app.discovery.local_chart;
         let (title, mut ids): (String, Vec<String>) = match pg {
+            Page::Charts if local > 0 => (
+                ["", "本地热播榜", "红心收藏榜", "最近加入榜"][local].into(),
+                app.local_chart(local),
+            ),
+            Page::Album => (
+                app.discovery.album.clone(),
+                app.s
+                    .tracks
+                    .iter()
+                    .filter(|t| t.album == app.discovery.album)
+                    .map(|t| t.id.clone())
+                    .collect(),
+            ),
             Page::Charts => (
                 (if app.board.is_empty() {
                     "排行榜"
@@ -1082,56 +1337,39 @@ impl View<'_> {
                     .map(|t| t.id.clone())
                     .collect(),
             ),
-            Page::Search => {
-                let items = if app.filter == 1 {
-                    app.web.clone()
-                } else {
-                    app.s
-                        .tracks
-                        .iter()
-                        .filter(|t| {
-                            [&t.title, &t.album, &t.artist]
-                                .iter()
-                                .any(|s| s.to_lowercase().contains(&q))
-                        })
-                        .map(|t| t.id.clone())
-                        .collect()
-                };
-                (
-                    if q.is_empty() {
-                        "搜索音乐".into()
-                    } else {
-                        format!("“{}” 的搜索结果", shorten(&app.query, 10))
-                    },
-                    items,
-                )
-            }
             Page::Library => (
-                "本地音乐".into(),
-                app.playables()
-                    .into_iter()
-                    .filter(|id| match app.filter {
-                        1 => app.track(id).is_some_and(|t| t.path.is_some()),
-                        2 => app.track(id).is_some_and(|t| t.demo.is_some()),
-                        _ => true,
+                "音乐库".into(),
+                app.s
+                    .tracks
+                    .iter()
+                    .filter(|t| {
+                        !t.catalog_only
+                            && match app.filter {
+                                1 => t.path.is_some() && !t.missing,
+                                2 => online::online(t),
+                                3 => t.demo.is_some(),
+                                4 => t.missing,
+                                _ => !t.missing && !t.id.starts_with("cnr-"),
+                            }
                     })
+                    .map(|t| t.id.clone())
                     .collect(),
             ),
             _ => ("歌单".into(), vec![]),
         };
         ids.retain(|id| app.track(id).is_some());
-        if pg == Page::Search && app.filter == 0 {
-            let mut seen: std::collections::HashSet<_> = ids.iter().cloned().collect();
-            for pl in &app.s.playlists {
-                if !q.is_empty() && pl.name.to_lowercase().contains(&q) {
-                    for id in &pl.ids {
-                        if seen.insert(id.clone()) && app.track(id).is_some() {
-                            ids.push(id.clone())
-                        }
-                    }
-                }
+        if pg == Page::Charts && local > 0 {
+            let now = chrono::Local::now();
+            let chart = app.s.local_charts.entry(local).or_default();
+            let day = chrono::DateTime::from_timestamp(chart.at, 0)
+                .map(|d| d.with_timezone(&chrono::Local).date_naive());
+            let snapshot: Vec<_> = ids.iter().take(200).cloned().collect();
+            if day != Some(now.date_naive()) || chart.ids != snapshot {
+                chart.update(now.timestamp(), snapshot, 0, title.clone());
+                app.changed()
             }
         }
+        app.sort_list(&mut ids);
         let cover = area(258., 95., 142., 142.);
         if pg == Page::Liked {
             a.tile(ui, 1, cover);
@@ -1145,8 +1383,10 @@ impl View<'_> {
             a.tile(ui, if pg == Page::Search { 12 } else { 5 }, cover)
         }
         let sub = match pg {
+            Page::Charts if local > 0 => "来自你的曲库",
             Page::Charts if app.board.is_empty() => "华语精选 · 离线目录",
-            Page::Charts => "网易云音乐 · 榜单目录",
+            Page::Album => "专辑",
+            Page::Charts => "网易云音乐 · 可播榜单",
             Page::Liked => "收藏",
             Page::Recent => "最近收听",
             Page::Artist => "歌手",
@@ -1154,6 +1394,7 @@ impl View<'_> {
             Page::Playlist => "编辑精选",
             Page::Search if app.filter == 1 => "在线目录",
             Page::Search => "曲库和目录",
+            Page::Library if app.filter == 2 => "在线曲目 · 仅保存曲目信息",
             _ => "本机曲库 · 可拖入文件或文件夹",
         };
         label(
@@ -1165,7 +1406,25 @@ impl View<'_> {
             p.grey,
         );
         bold(ui, 425., 153., shorten(&title, 20), 32., p.ink);
-        let first = ids.iter().position(|id| app.resolve(id).is_some());
+        if pg == Page::Artist {
+            let ids_set: std::collections::HashSet<_> = ids.iter().collect();
+            let total = app
+                .s
+                .log
+                .iter()
+                .filter(|(_, s)| ids_set.contains(s))
+                .count();
+            let liked = app.s.liked.iter().filter(|s| ids_set.contains(*s)).count();
+            label(
+                ui,
+                612.,
+                215.,
+                format!("播放 {total} 次     ·     收藏 {liked} 首"),
+                15.,
+                p.grey,
+            );
+        }
+        let first = ids.iter().position(|id| app.playback_key(id).is_some());
         if pill(
             ui,
             area(427., 195., 129., 40.),
@@ -1177,8 +1436,8 @@ impl View<'_> {
             ACC,
             WHITE,
         ) {
-            if let Some(i) = first {
-                app.list(ids.clone(), i)
+            if first.is_some() {
+                app.play_set(ids.clone())
             } else {
                 app.pick(false)
             }
@@ -1199,10 +1458,55 @@ impl View<'_> {
                 ) {
                     app.pick(true)
                 }
-                for (i, name) in ["全部", "导入的音乐", "内置试听"].iter().enumerate() {
+                if app.scan.is_some() {
+                    label(ui, 861., 152., "正在扫描音乐…", 14., ACC)
+                }
+                let missing = app.s.tracks.iter().filter(|t| t.missing).count();
+                if missing > 0
+                    && pill(
+                        ui,
+                        area(1102., 114., 139., 34.),
+                        &format!("暂不可用  {missing}"),
+                        p.raised,
+                        if app.filter == 4 { ACC } else { p.grey },
+                    )
+                {
+                    app.filter = 4;
+                    app.offset = 0
+                }
+                if pill(
+                    ui,
+                    area(1250., 114., 141., 34.),
+                    if app.checks.is_some() {
+                        "正在检查…"
+                    } else {
+                        "检查本地文件"
+                    },
+                    p.raised,
+                    p.grey,
+                ) {
+                    app.verify_files()
+                }
+                if missing == 0 && app.filter == 4 {
+                    app.filter = 1
+                }
+                if pill(
+                    ui,
+                    area(842., 195., 106., 40.),
+                    if app.discovery.sort == 4 {
+                        "按加入时间"
+                    } else {
+                        "加入时间"
+                    },
+                    p.raised,
+                    if app.discovery.sort == 4 { ACC } else { p.grey },
+                ) {
+                    app.toggle_sort(4)
+                }
+                for (i, name) in ["全部", "本地", "在线", "试听"].iter().enumerate() {
                     if pill(
                         ui,
-                        area(1002. + i as f32 * 131., 195., 119., 40.),
+                        area(980. + i as f32 * 106., 195., 98., 40.),
                         name,
                         if i == app.filter { p.raised } else { p.bg },
                         if i == app.filter { ACC } else { p.grey },
@@ -1234,74 +1538,119 @@ impl View<'_> {
                     app.panel = Panel::Clear
                 }
             }
-            Page::Search => {
-                if pill(ui, area(572., 195., 113., 40.), "重新搜索", p.raised, p.ink) {
-                    app.open_search()
-                }
-                if pill(
-                    ui,
-                    area(1057., 195., 141., 40.),
-                    "本机与精选",
-                    p.raised,
-                    if app.filter == 0 { ACC } else { p.grey },
-                ) {
-                    app.filter = 0;
-                    app.offset = 0
-                }
-                if pill(
-                    ui,
-                    area(1212., 195., 185., 40.),
-                    if app.request.is_some() {
-                        "正在查询…"
-                    } else {
-                        "搜索网易云目录"
-                    },
-                    p.raised,
-                    if app.filter == 1 { ACC } else { p.grey },
-                ) {
-                    if q.is_empty() {
-                        app.open_search()
-                    } else {
-                        app.filter = 1;
-                        app.request(None)
-                    }
-                }
-            }
             Page::Charts => {
                 if pill(
                     ui,
-                    area(572., 195., 155., 40.),
+                    area(568., 195., 145., 40.),
                     if app.request.is_some() {
-                        "正在获取…"
+                        "正在验证…"
                     } else {
-                        "获取在线榜单"
+                        "刷新在线榜单"
                     },
                     p.raised,
                     p.ink,
                 ) {
-                    app.request(Some(app.chart))
+                    app.discovery.local_chart = 0;
+                    app.request_catalog(Some(app.chart), true)
                 }
-                for (i, (name, _)) in online::CHARTS.iter().enumerate() {
-                    let active = app.chart == i;
+                if local == 0 && !app.board.is_empty() {
+                    let available = ids
+                        .iter()
+                        .any(|id| app.track(id).is_some_and(|t| t.catalog_only));
                     if pill(
                         ui,
-                        area(257. + i as f32 * 115., 260., 108., 38.),
-                        name,
-                        if active { p.raised } else { p.bg },
-                        if active { ACC } else { p.grey },
-                    ) && app.request.is_none()
+                        area(725., 195., 142., 40.),
+                        if available {
+                            "本榜加入音乐库"
+                        } else {
+                            "已加入音乐库"
+                        },
+                        p.raised,
+                        if available { ACC } else { p.grey },
+                    ) && available
                     {
-                        app.chart = i;
-                        app.board.clear();
+                        app.set_library_membership(&ids, true)
+                    }
+                }
+                for (i, name) in ["在线", "本地热播", "红心收藏", "最近加入"]
+                    .iter()
+                    .enumerate()
+                {
+                    if pill(
+                        ui,
+                        area(953. + i as f32 * 114., 195., 105., 40.),
+                        name,
+                        if i == local { p.raised } else { p.bg },
+                        if i == local { ACC } else { p.grey },
+                    ) {
+                        app.discovery.local_chart = i;
                         app.offset = 0;
-                        app.request(Some(i))
+                        app.discovery.reset_query();
+                        if i == 0 {
+                            app.request(Some(app.chart))
+                        }
+                    }
+                }
+                if local == 0 {
+                    if let Some(err) = &app.playback.catalog_error {
+                        label(ui, 938., 140., shorten(err, 28), 14., ACC)
+                    } else if let Some(b) = app.s.charts.get(&app.chart) {
+                        let when = chrono::DateTime::from_timestamp(b.at, 0)
+                            .map(|t| {
+                                t.with_timezone(&chrono::Local)
+                                    .format("%m/%d %H:%M")
+                                    .to_string()
+                            })
+                            .unwrap_or_default();
+                        label(
+                            ui,
+                            945.,
+                            140.,
+                            format!(
+                                "{}   ·   {}   ·   已过滤 {} 首",
+                                when,
+                                if b.previous.is_empty() {
+                                    "首次记录"
+                                } else {
+                                    "对比上次榜单"
+                                },
+                                b.skipped
+                            ),
+                            14.,
+                            p.grey,
+                        )
+                    }
+                    for (i, (name, _)) in online::CHARTS.iter().enumerate() {
+                        let active = app.chart == i;
+                        if pill(
+                            ui,
+                            area(257. + i as f32 * 115., 260., 108., 38.),
+                            name,
+                            if active { p.raised } else { p.bg },
+                            if active { ACC } else { p.grey },
+                        ) {
+                            app.offset = 0;
+                            app.discovery.reset_query();
+                            app.request(Some(i))
+                        }
                     }
                 }
             }
             _ => {}
         }
-        let y = if pg == Page::Charts { 334. } else { 283. };
-        let rows = if pg == Page::Charts { 7 } else { 8 };
+        let online_chart = pg == Page::Charts && local == 0;
+        self.song_table(
+            ids,
+            if online_chart { 334. } else { 283. },
+            if online_chart { 7 } else { 8 },
+        )
+    }
+    pub fn song_table(&mut self, ids: Vec<String>, y: f32, rows: usize) {
+        let ui = &*self.ui;
+        let app = &mut *self.app;
+        let a = self.art;
+        let p = self.p;
+        let pg = app.page;
         let max = ids.len().saturating_sub(rows);
         if ui.rect_contains_pointer(area(247., y, 1165., 868. - y)) && app.panel == Panel::None {
             let delta = ui.input(|i| i.raw_scroll_delta.y);
@@ -1311,14 +1660,45 @@ impl View<'_> {
             }
         }
         app.offset = app.offset.min(max);
-        for (x, title) in [
-            (276., "#"),
-            (326., "歌曲"),
-            (651., "歌手"),
-            (872., "专辑"),
-            (1174., "时长"),
+        for (x, title, key) in [
+            (276., "#", 0),
+            (326., "歌曲", 1),
+            (651., "歌手", 2),
+            (872., "专辑", 6),
+            (1174., "时长", 3),
         ] {
-            label(ui, x, y, title, 14., p.faint)
+            let active = key > 0 && app.discovery.sort == key;
+            let b = hit(
+                ui,
+                area(
+                    x - 8.,
+                    y - 18.,
+                    if key == 3 || key == 0 { 59. } else { 118. },
+                    36.,
+                ),
+            );
+            label(
+                ui,
+                x,
+                y,
+                format!(
+                    "{title}{}",
+                    if active {
+                        if app.discovery.descending {
+                            " ↓"
+                        } else {
+                            " ↑"
+                        }
+                    } else {
+                        ""
+                    }
+                ),
+                14.,
+                if active || b.hovered() { ACC } else { p.faint },
+            );
+            if b.clicked() {
+                app.toggle_sort(key)
+            }
         }
         if max > 0 {
             label(
@@ -1329,10 +1709,10 @@ impl View<'_> {
                 12.,
                 p.faint,
             );
-            if a.ib(ui, "chevron-left", 1343., y, 18., p.grey, "上一页") {
+            if a.ib(ui, "chevron-left", (1343., y), 18., p.grey, "上一页") {
                 app.offset = app.offset.saturating_sub(rows)
             }
-            if a.ib(ui, "chevron-right", 1384., y, 18., p.grey, "下一页") {
+            if a.ib(ui, "chevron-right", (1384., y), 18., p.grey, "下一页") {
                 app.offset = (app.offset + rows).min(max)
             }
         }
@@ -1344,6 +1724,7 @@ impl View<'_> {
                 match pg {
                     Page::Liked => "点击歌曲旁的爱心，收藏你喜欢的音乐",
                     Page::Recent => "播放过的音乐会留在这里",
+                    Page::Charts => "还没有相关记录，播放、收藏或导入音乐后再来看看",
                     Page::Search if app.request.is_some() => "正在搜索…",
                     Page::Search => "没有匹配的歌曲，换个关键词试试",
                     Page::Playlist => "在歌曲菜单中选择「添加到歌单」",
@@ -1358,9 +1739,18 @@ impl View<'_> {
                 continue;
             };
             let cy = y + 60. + (i - app.offset) as f32 * 68.;
-            let current = app.s.current.as_ref() == Some(id);
+            let current = app.s.current.as_ref() == Some(id)
+                || app
+                    .playback
+                    .local
+                    .get(id)
+                    .is_some_and(|linked| Some(linked) == app.s.current.as_ref());
             let zone = area(253., cy - 32., 1151., 64.);
             let over = ui.rect_contains_pointer(zone);
+            if over && ui.input(|i| i.pointer.secondary_clicked()) {
+                app.target = id.clone();
+                app.panel = Panel::Menu
+            }
             if current || over {
                 rect(
                     ui,
@@ -1404,15 +1794,47 @@ impl View<'_> {
                 )
             }
             photo(ui, a.texture(&t), area(324., cy - 23., 46., 46.), 6);
-            let origin = if t.demo.is_some() {
-                "内置试听"
-            } else if t.id.starts_with("cnr-") {
-                "电台直播"
-            } else if app.resolve(id).is_none() {
-                "曲目信息"
-            } else {
-                "本地音源"
-            };
+            let mut origin = app.source_label(&t).to_string();
+            if pg == Page::Charts {
+                let trend = if app.discovery.local_chart == 0 {
+                    app.s.charts.get(&app.chart)
+                } else {
+                    app.s.local_charts.get(&app.discovery.local_chart)
+                };
+                if let Some(d) = trend.and_then(|b| b.movement(id)) {
+                    origin += &format!(
+                        "   ·   {}",
+                        if d > 0 {
+                            format!("↑ {d} 名")
+                        } else if d < 0 {
+                            format!("↓ {} 名", -d)
+                        } else {
+                            "持平".to_owned()
+                        }
+                    )
+                }
+            }
+            if pg == Page::Recent || pg == Page::Charts && app.discovery.local_chart == 1 {
+                let mut events = app.s.log.iter().enumerate().filter(|(_, (_, k))| k == id);
+                if let Some((index, (last, _))) = events.next_back() {
+                    let date = chrono::DateTime::from_timestamp(*last, 0)
+                        .map(|t| {
+                            t.with_timezone(&chrono::Local)
+                                .format(if app.s.imported_stats.unknown_time(index) {
+                                    "%m/%d"
+                                } else {
+                                    "%m/%d %H:%M"
+                                })
+                                .to_string()
+                        })
+                        .unwrap_or_default();
+                    origin = if pg == Page::Charts {
+                        format!("{} 次  ·  {origin}", 1 + events.count())
+                    } else {
+                        format!("{} 次   ·   {}", 1 + events.count(), date)
+                    }
+                }
+            }
             bold(
                 ui,
                 386.,
@@ -1437,8 +1859,8 @@ impl View<'_> {
             }
             label(ui, 872., cy, shorten(&t.album, 17), 14., p.grey);
             if !t.album.is_empty() && hit(ui, area(867., cy - 24., 269., 48.)).clicked() {
-                app.query = t.album.clone();
-                app.search();
+                app.go(Page::Album);
+                app.discovery.album = t.album.clone();
                 return;
             }
             label(
@@ -1448,7 +1870,11 @@ impl View<'_> {
                 if t.duration > 0. {
                     timestamp(t.duration)
                 } else {
-                    "直播".into()
+                    if t.id.starts_with("cnr-") {
+                        "直播".into()
+                    } else {
+                        "--:--".into()
+                    }
                 },
                 14.,
                 p.faint,
@@ -1456,8 +1882,7 @@ impl View<'_> {
             if a.ib(
                 ui,
                 "heart",
-                1304.,
-                cy,
+                (1304., cy),
                 19.,
                 if app.s.liked.contains(id) {
                     ACC
@@ -1468,7 +1893,7 @@ impl View<'_> {
             ) {
                 app.like(id)
             }
-            if a.ib(ui, "more", 1371., cy, 22., p.grey, "歌曲菜单") {
+            if a.ib(ui, "more", (1371., cy), 22., p.grey, "歌曲菜单") {
                 app.target = id.clone();
                 app.panel = Panel::Menu
             }

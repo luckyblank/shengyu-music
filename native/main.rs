@@ -1,15 +1,25 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod art;
 mod audio;
+mod availability;
 mod broadcast;
+mod decoder;
 mod desktop;
+mod discovery;
 mod effects;
+mod instance;
 mod library;
+mod lyrics;
 mod model;
 mod online;
 mod panels;
+mod playback;
+mod poster;
 mod preferences;
+mod recommend;
+mod search;
 mod stats;
+mod streaming;
 mod views;
 
 use art::*;
@@ -32,23 +42,27 @@ struct Player {
     mini: bool,
     hidden: bool,
     full: bool,
+    instance: Option<instance::Instance>,
+    requested_capture: bool,
+    closing: bool,
 }
 fn main() -> eframe::Result<()> {
-    let home = library::profile().ok().map(|(path, _)| path);
-    let _guard = home.and_then(|home| {
-        std::fs::create_dir_all(&home).ok()?;
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(home.join("instance.lock"))
-            .ok()?;
-        if fs2::FileExt::try_lock_exclusive(&file).is_err() {
-            eprintln!("声屿音乐已在运行");
-            std::process::exit(1)
-        }
-        Some(file)
-    });
+    let instance = match library::profile() {
+        Ok((home, _)) => match instance::Instance::acquire(&home) {
+            Ok(None) => return Ok(()),
+            Ok(Some(instance)) => Some(instance),
+            Err(e) => {
+                eprintln!("无法打开声屿音乐 · {e}");
+                rfd::MessageDialog::new()
+                    .set_level(rfd::MessageLevel::Error)
+                    .set_title("无法启动声屿音乐")
+                    .set_description(e)
+                    .show();
+                return Ok(());
+            }
+        },
+        Err(_) => None,
+    };
     let viewport = ViewportBuilder::default()
         .with_inner_size([1320., 880.])
         .with_min_inner_size([480., 134.])
@@ -61,7 +75,7 @@ fn main() -> eframe::Result<()> {
             viewport,
             ..Default::default()
         },
-        Box::new(|cc| {
+        Box::new(move |cc| {
             let ctx = &cc.egui_ctx;
             fonts(ctx);
             let hwnd = match cc.window_handle().ok().map(|h| h.as_raw()) {
@@ -69,13 +83,25 @@ fn main() -> eframe::Result<()> {
                 _ => 0,
             };
             let desktop = Desktop::new(hwnd);
-            let mut art = Art::new(ctx);
+
+            let art = Art::new(ctx);
             let mut app = Music::new();
-            art.hydrate(ctx, &app.s.tracks);
             let capture = std::env::var_os("SHENGYU_CAPTURE").map(PathBuf::from);
             if capture.is_some() {
                 app.page = match std::env::var("SHENGYU_SCREEN").unwrap_or_default().as_str() {
                     "daily" => Page::Daily,
+                    "dailysongs" => {
+                        app.discovery.daily_tab = 5;
+                        Page::Daily
+                    }
+                    "stories" => {
+                        app.discovery.daily_tab = 4;
+                        Page::Daily
+                    }
+                    "latest" => {
+                        app.discovery.hero_page = 1;
+                        Page::Home
+                    }
                     "report" => Page::Report,
                     "now" => Page::Now,
                     "library" => Page::Library,
@@ -84,15 +110,61 @@ fn main() -> eframe::Result<()> {
                     "charts" => Page::Charts,
                     "time" => Page::Time,
                     "favorites" => Page::Liked,
-                    "search" => Page::Search,
+                    "search" => {
+                        app.query = "郭顶".into();
+                        Page::Search
+                    }
+                    "searchbox" => {
+                        app.open_search();
+                        Page::Home
+                    }
+                    "versions" => {
+                        app.open_lyrics(None);
+                        app.lrc.searching = true;
+                        app.lrc.query = crate::lyrics::query(app.current());
+                        Page::Now
+                    }
+                    "lyrics" => {
+                        app.open_lyrics(None);
+                        Page::Now
+                    }
+                    "queue" => {
+                        app.show(Panel::Queue);
+                        Page::Home
+                    }
+                    "menu" => {
+                        app.target = app.current().id.clone();
+                        app.show(Panel::Menu);
+                        Page::Library
+                    }
+                    "poster" => {
+                        app.show_poster(&app.current().id.clone());
+                        Page::Now
+                    }
+                    "eq" => {
+                        app.show(Panel::Eq);
+                        Page::Settings
+                    }
+                    "mv" => Page::Mv,
+                    "light" => {
+                        app.s.light = true;
+                        Page::Home
+                    }
+                    "artist" => {
+                        app.artist = app.current().artist.clone();
+                        Page::Artist
+                    }
+                    "album" => {
+                        app.discovery.album = app.current().album.clone();
+                        Page::Album
+                    }
                     _ => Page::Home,
                 };
             }
-            let files = std::env::args_os()
-                .skip(1)
-                .map(PathBuf::from)
-                .filter(|p| p.exists())
-                .collect::<Vec<_>>();
+            if let Some(running) = instance.as_ref() {
+                running.announce(hwnd)
+            }
+            let files = instance::arguments();
             if !files.is_empty() {
                 app.import(files)
             }
@@ -106,6 +178,9 @@ fn main() -> eframe::Result<()> {
                 mini: false,
                 hidden: false,
                 full: false,
+                instance,
+                requested_capture: false,
+                closing: false,
             }))
         }),
     )
@@ -146,7 +221,10 @@ impl Player {
             self.app.open_search();
             return;
         }
-        if self.app.panel != Panel::None || ctx.wants_keyboard_input() {
+        if self.app.panel != Panel::None
+            || ctx.wants_keyboard_input()
+            || ctx.input(|i| i.modifiers.ctrl || i.modifiers.alt || i.modifiers.command)
+        {
             return;
         }
         let a = &mut self.app;
@@ -178,7 +256,11 @@ impl Player {
             return;
         }
         if hot(Key::N) {
-            a.go(Page::Now)
+            if a.page == Page::Now {
+                a.back()
+            } else {
+                a.go(Page::Now)
+            }
         }
         if hot(Key::E) {
             a.show(Panel::Eq)
@@ -198,6 +280,7 @@ impl eframe::App for Player {
         for action in self.desktop.poll() {
             match action {
                 Action::Toggle => self.app.toggle(),
+                Action::Stop => self.app.stop(),
                 Action::Next => self.app.advance(1, false),
                 Action::Previous => self.app.advance(-1, false),
                 Action::Show => {
@@ -206,11 +289,27 @@ impl eframe::App for Player {
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(ViewportCommand::Focus)
                 }
-                Action::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
+                Action::Quit => {
+                    self.hidden = false;
+                    self.closing = true;
+                }
                 Action::Mini => {
                     self.hidden = false;
                     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                     self.toggle_mini(ctx)
+                }
+            }
+        }
+        if self.closing {
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            ctx.request_repaint()
+        }
+        if self.app.scan.is_none() {
+            if let Some(instance) = self.instance.as_mut() {
+                let files = instance.pending();
+                if !files.is_empty() {
+                    self.app.import(files)
                 }
             }
         }
@@ -225,7 +324,8 @@ impl eframe::App for Player {
         if !dropped.is_empty() {
             self.app.import(dropped)
         }
-        self.app.tick(ctx, &mut self.art);
+        self.app.tick();
+        self.art.poll_images(ctx);
         if self.last_update.elapsed() > Duration::from_millis(400) {
             let t = self.app.current();
             self.desktop.update(
@@ -261,8 +361,31 @@ impl eframe::App for Player {
             }
         }
         self.app.overlay(ctx, &self.art);
+        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+            let bounds = ctx.screen_rect();
+            let painter = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::new("dropzone")));
+            painter.rect_filled(bounds, 0, Color32::from_black_alpha(196));
+            painter.rect_stroke(
+                bounds.shrink(18.),
+                18,
+                Stroke::new(2f32, ACC),
+                StrokeKind::Inside,
+            );
+            painter.text(
+                bounds.center(),
+                Align2::CENTER_CENTER,
+                "松开即可导入音乐文件、文件夹或 LRC 歌词",
+                FontId::proportional(23.),
+                Color32::WHITE,
+            );
+        }
         if let Some(path) = self.capture.as_ref() {
-            if self.frames == 12 {
+            if self.frames >= 12
+                && !self.requested_capture
+                && self.app.scan.is_none()
+                && (self.app.panel != Panel::Poster || self.app.poster.ready())
+            {
+                self.requested_capture = true;
                 ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()))
             }
             for event in ctx.input(|i| i.events.clone()) {
@@ -282,7 +405,7 @@ impl eframe::App for Player {
                     ctx.send_viewport_cmd(ViewportCommand::Close)
                 }
             }
-            if self.frames > 160 {
+            if self.frames > 480 {
                 ctx.send_viewport_cmd(ViewportCommand::Close)
             }
         }

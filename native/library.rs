@@ -36,6 +36,16 @@ pub struct Track {
     pub art: usize,
     pub demo: Option<usize>,
     pub lyrics: Option<PathBuf>,
+    pub service_id: Option<u64>,
+    pub popularity: u8,
+    pub added: i64,
+    pub genre: String,
+    pub artwork: String,
+    /// Temporary provider results are separate from explicit library imports.
+    /// Old libraries without this field retain all previously saved songs.
+    pub catalog_only: bool,
+    #[serde(skip)]
+    pub missing: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -45,9 +55,28 @@ pub struct Playlist {
     pub ids: Vec<String>,
 }
 
+/// Electron's dayLog stores only dates. Use its separate hourly counters for
+/// all-time summaries and never count the synthetic noon date anchor as a play.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LegacyStats {
+    pub records: usize,
+    pub dates_only: bool,
+    pub hours: [u32; 24],
+    pub genres: std::collections::HashMap<String, u32>,
+    pub artists: std::collections::HashMap<String, u32>,
+}
+impl LegacyStats {
+    pub fn unknown_time(&self, n: usize) -> bool {
+        self.dates_only && n < self.records
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
+    pub imported_stats: LegacyStats,
+    pub local_charts: std::collections::HashMap<usize, crate::online::Snapshot>,
     pub tracks: Vec<Track>,
     pub liked: Vec<String>,
     pub playlists: Vec<Playlist>,
@@ -57,6 +86,9 @@ pub struct State {
     pub current: Option<String>,
     pub position: f32,
     pub volume: f32,
+    pub muted: bool,
+    pub eq_enabled: bool,
+    pub queue_initialized: bool,
     pub eq: [f32; 5],
     pub mode: usize,
     pub light: bool,
@@ -64,11 +96,17 @@ pub struct State {
     pub fade: f32,
     pub searches: Vec<String>,
     pub lyric_color: [u8; 3],
+    pub auto_lyrics: bool,
+    pub lyrics_preferences: std::collections::HashMap<String, crate::lyrics::Preference>,
+    pub charts: std::collections::HashMap<usize, crate::online::Snapshot>,
+    pub effect: usize,
 }
 
 impl Default for State {
     fn default() -> Self {
         Self {
+            imported_stats: Default::default(),
+            local_charts: Default::default(),
             tracks: vec![],
             liked: vec![],
             playlists: vec![],
@@ -78,6 +116,9 @@ impl Default for State {
             current: None,
             position: 0.0,
             volume: 0.68,
+            muted: false,
+            eq_enabled: true,
+            queue_initialized: false,
             eq: [0.0; 5],
             mode: 0,
             light: false,
@@ -85,6 +126,10 @@ impl Default for State {
             fade: 6.0,
             searches: vec![],
             lyric_color: [255, 255, 255],
+            auto_lyrics: true,
+            lyrics_preferences: Default::default(),
+            charts: Default::default(),
+            effect: 0,
         }
     }
 }
@@ -102,7 +147,44 @@ fn unique(values: &mut Vec<String>) {
     values.retain(|s| !s.is_empty() && seen.insert(s.clone()));
 }
 
+impl State {
+    /// Keep references usable across restarts without writing entire searches
+    /// or expired links to the profile. The catalog IDs are sufficient to
+    /// resolve a fresh grant on demand.
+    pub fn prune_catalog(&mut self, visible: &[String]) {
+        if !self.tracks.iter().any(|t| t.catalog_only) {
+            return;
+        }
+        let keep: HashSet<&str> = self
+            .liked
+            .iter()
+            .chain(&self.recent)
+            .chain(&self.queue)
+            .chain(self.current.iter())
+            .chain(self.playlists.iter().flat_map(|pl| &pl.ids))
+            .chain(self.log.iter().map(|entry| &entry.1))
+            .chain(self.charts.values().flat_map(|chart| &chart.ids))
+            .chain(self.lyrics_preferences.keys())
+            .chain(visible)
+            .map(String::as_str)
+            .collect();
+        self.tracks.retain(|t| {
+            !t.catalog_only
+                || t.path.is_some()
+                || t.id.starts_with("editor-")
+                || keep.contains(t.id.as_str())
+        });
+    }
+}
+
 fn normalize(state: &mut State) {
+    discard_retired_sources(state);
+    state.effect = state.effect.min(4);
+    state.local_charts.retain(|k, _| (1..=3).contains(k));
+    state.charts.retain(|k, _| *k < crate::online::CHARTS.len());
+    for pref in state.lyrics_preferences.values_mut() {
+        pref.offset = pref.offset.clamp(-10000, 10000);
+    }
     state.position = finite(state.position, 0.0, 0.0, 604_800.0);
     state.volume = finite(state.volume, 0.68, 0.0, 1.0);
     state.fade = finite(state.fade, 6.0, 0.0, 12.0);
@@ -117,6 +199,12 @@ fn normalize(state: &mut State) {
     for track in &mut state.tracks {
         track.duration = finite(track.duration, 0.0, 0.0, 604_800.0);
         track.art %= 20;
+        if !track.artwork.is_empty() {
+            track.artwork = crate::online::artwork_url(&track.artwork).unwrap_or_default()
+        }
+        if !crate::online::online(track) {
+            track.catalog_only = false
+        }
         if track.demo.is_some_and(|n| n >= 6) {
             track.demo = None;
         }
@@ -138,6 +226,10 @@ fn normalize(state: &mut State) {
     }
     state.log.retain(|(time, id)| *time > 0 && !id.is_empty());
     if state.log.len() > MAX_LOG_ENTRIES {
+        state.imported_stats.records = state
+            .imported_stats
+            .records
+            .saturating_sub(state.log.len() - MAX_LOG_ENTRIES);
         state.log.drain(..state.log.len() - MAX_LOG_ENTRIES);
     }
     if state.current.as_deref() == Some("") {
@@ -215,7 +307,9 @@ fn decode_text(bytes: &[u8]) -> String {
     if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
         let little = bytes[0] == 0xff;
         let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|b| {
                 if little {
                     u16::from_le_bytes([b[0], b[1]])
@@ -279,7 +373,7 @@ fn make_directory(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path.parent().ok_or("目标路径缺少父目录")?;
     make_directory(parent)?;
     let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
@@ -329,6 +423,7 @@ fn write_state_impl(directory: &Path, state: &State, first_migration: bool) -> R
         Err(error) => return Err(format!("无法检查现有存档，已取消保存：{error}")),
     }
     let mut clean = state.clone();
+    clean.prune_catalog(&[]);
     normalize(&mut clean);
     let bytes =
         serde_json::to_vec_pretty(&json!({"format":"shengyu-rust","version":1,"state":clean}))
@@ -414,7 +509,7 @@ fn number(value: &Value, key: &str, fallback: f32) -> f32 {
 }
 
 // This non-cryptographic hash only names local cache entries and stable path IDs.
-fn fingerprint(bytes: &[u8]) -> u64 {
+pub(crate) fn fingerprint(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf29ce484222325, |h, b| {
         (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
     })
@@ -432,7 +527,7 @@ fn image_extension(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-fn cache_picture(directory: &Path, bytes: &[u8]) -> Option<PathBuf> {
+pub(crate) fn cache_picture(directory: &Path, bytes: &[u8]) -> Option<PathBuf> {
     if bytes.len() > MAX_COVER_BYTES {
         return None;
     }
@@ -491,6 +586,84 @@ fn old_cover(value: &Value, directory: &Path) -> Option<PathBuf> {
     )
 }
 
+fn import_history(value: &Value, state: &mut State) {
+    let stats = &value["playStats"];
+    let counts = |name: &str| {
+        stats[name]
+            .as_object()
+            .into_iter()
+            .flat_map(|map| map.iter())
+            .filter_map(|(name, num)| Some((name.clone(), u32::try_from(num.as_u64()?).ok()?)))
+            .filter(|(name, n)| !name.trim().is_empty() && *n > 0)
+            .collect()
+    };
+    let hours = stats["hours"].as_array().filter(|v| v.len() == 24);
+    state.imported_stats = LegacyStats {
+        records: state.log.len(),
+        dates_only: value["dayLog"].is_array(),
+        hours: std::array::from_fn(|i| {
+            hours
+                .and_then(|v| v[i].as_u64())
+                .and_then(|v| v.try_into().ok())
+                .unwrap_or(0)
+        }),
+        genres: counts("genres"),
+        artists: counts("artists"),
+    };
+    for (i, (_, key)) in crate::online::CHARTS.iter().enumerate() {
+        let snapshot = &value["chartSnapshots"][*key];
+        let Some(at) = snapshot["date"]
+            .as_str()
+            .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+            .and_then(|date| date.and_hms_opt(0, 0, 0))
+            .and_then(|local| Local.from_local_datetime(&local).earliest())
+            .map(|t| t.timestamp())
+        else {
+            continue;
+        };
+        let Some(ranks) = snapshot["ranks"].as_object() else {
+            continue;
+        };
+        let mut pairs = ranks
+            .iter()
+            .filter(|(id, _)| crate::online::provider_id(id).is_some())
+            .filter_map(|(id, n)| Some((n.as_u64()?, id.clone())))
+            .filter(|(n, _)| *n > 0)
+            .collect::<Vec<_>>();
+        pairs.sort();
+        if pairs.is_empty() {
+            continue;
+        }
+        let ids = pairs.into_iter().take(150).map(|(_, id)| id).collect();
+        state.charts.insert(
+            i,
+            crate::online::Snapshot {
+                at,
+                ids,
+                label: "旧版名次".into(),
+                ..Default::default()
+            },
+        );
+    }
+}
+
+fn discard_retired_sources(state: &mut State) {
+    let alive = |id: &String| !id.starts_with("audius-");
+    state.tracks.retain(|t| alive(&t.id) || t.path.is_some());
+    state.liked.retain(alive);
+    state.queue.retain(alive);
+    state.recent.retain(alive);
+    state.log.retain(|(_, id)| alive(id));
+    for list in &mut state.playlists {
+        list.ids.retain(alive)
+    }
+    state.lyrics_preferences.retain(|id, _| alive(id));
+    if !state.current.as_ref().is_none_or(alive) {
+        state.current = None;
+        state.position = 0.
+    }
+}
+
 fn migrate_electron(value: &Value, directory: &Path) -> Result<State, String> {
     if !value.is_object() || !value.get("playback").is_some_and(Value::is_object) {
         return Err("旧 Electron 存档结构无法识别，未修改原文件".into());
@@ -527,6 +700,15 @@ fn migrate_electron(value: &Value, directory: &Path) -> Result<State, String> {
                     cover: old_cover(item, directory),
                     demo: None,
                     lyrics,
+                    added: number(item, "addedAt", 0.0) as i64 / 1000,
+                    genre: string(item, "genre"),
+                    popularity: number(item, "playCount", 0.0).clamp(0., 100.) as u8,
+                    artwork: if field == "onlineTracks" {
+                        crate::online::trusted_url(&string(item, "coverUrl")).unwrap_or_default()
+                    } else {
+                        String::new()
+                    },
+                    ..Default::default()
                 });
             }
         }
@@ -538,11 +720,9 @@ fn migrate_electron(value: &Value, directory: &Path) -> Result<State, String> {
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     state.position = number(&value["playback"], "position", 0.0);
-    state.volume = if value["playback"]["muted"] == true {
-        0.0
-    } else {
-        number(&value["playback"], "volume", 0.68)
-    };
+    state.volume = number(&value["playback"], "volume", 0.68);
+    state.muted = value["playback"]["muted"] == true;
+    state.queue_initialized = value["playback"].get("queue").is_some();
     state.mode = if value["playback"]["shuffled"] == true {
         3
     } else {
@@ -554,6 +734,9 @@ fn migrate_electron(value: &Value, directory: &Path) -> Result<State, String> {
     };
     if let Some(array) = value["playlists"].as_array() {
         for list in array {
+            if matches!(list["id"].as_str(), Some("p-online-1" | "p-online-2")) {
+                continue;
+            }
             state.playlists.push(Playlist {
                 name: string(list, "title"),
                 ids: ids(&list["trackIds"]),
@@ -569,7 +752,7 @@ fn migrate_electron(value: &Value, directory: &Path) -> Result<State, String> {
                 Some((ms / 1000, id))
             })
             .collect();
-        recent.sort_by(|a, b| b.0.cmp(&a.0));
+        recent.sort_by_key(|entry| std::cmp::Reverse(entry.0));
         state.recent = recent.iter().map(|(_, id)| id.clone()).collect();
         if value.get("dayLog").and_then(Value::as_array).is_none() {
             state.log = recent;
@@ -589,7 +772,8 @@ fn migrate_electron(value: &Value, directory: &Path) -> Result<State, String> {
             }
         }
     }
-    if value["equalizer"]["enabled"] == true {
+    state.eq_enabled = value["equalizer"]["enabled"] != false;
+    {
         if let Some(gains) = value["equalizer"]["gains"].as_array() {
             for (index, gain) in gains.iter().take(5).enumerate() {
                 state.eq[index] = gain.as_f64().unwrap_or(0.0) as f32;
@@ -599,7 +783,22 @@ fn migrate_electron(value: &Value, directory: &Path) -> Result<State, String> {
     let settings = &value["settings"];
     state.light = settings["theme"].as_str() == Some("light");
     state.private = settings["privateSession"] == true;
-    state.fade = number(settings, "crossfadeSec", 6.0);
+    state.fade = number(
+        settings,
+        "crossfadeSec",
+        if settings["crossfade"] == false {
+            0.
+        } else {
+            6.
+        },
+    );
+    state.effect = match settings["fx"].as_str() {
+        Some("live") => 1,
+        Some("vocal") => 2,
+        Some("bass") => 3,
+        Some("3d") => 4,
+        _ => 0,
+    };
     state.searches = ids(&settings["searchHistory"]);
     if let Some(color) = settings["lyricsColor"]
         .as_str()
@@ -628,12 +827,7 @@ fn migrate_electron(value: &Value, directory: &Path) -> Result<State, String> {
     for demo in 0..6 {
         let id = (demo + 1).to_string();
         if referenced.contains(&id) && !state.tracks.iter().any(|t| t.id == id) {
-            state.tracks.push(Track {
-                id,
-                demo: Some(demo),
-                art: demo,
-                ..Track::default()
-            });
+            state.tracks.push(crate::online::demos().swap_remove(demo));
         }
     }
     if let Some(lyrics) = value["lyricsTexts"].as_object() {
@@ -649,6 +843,8 @@ fn migrate_electron(value: &Value, directory: &Path) -> Result<State, String> {
             }
         }
     }
+    discard_retired_sources(&mut state);
+    import_history(value, &mut state);
     normalize(&mut state);
     Ok(state)
 }
@@ -679,10 +875,15 @@ fn audio_file(path: &Path) -> bool {
         })
 }
 
-fn sidecar(path: &Path) -> Option<PathBuf> {
+pub(crate) fn sidecar(path: &Path) -> Option<PathBuf> {
     let direct = path.with_extension("lrc");
     if direct.is_file() {
         return Some(direct);
+    }
+    // Avoid enumerating the complete folder once per song on Windows.
+    // Its normal file lookup already ignores extension case.
+    if cfg!(windows) {
+        return None;
     }
     let stem = path.file_stem()?.to_string_lossy().to_lowercase();
     fs::read_dir(path.parent()?)
@@ -705,6 +906,7 @@ fn describe(path: PathBuf, cache: Option<&Path>) -> Track {
     let hash = fingerprint(key.as_bytes());
     let mut track = Track {
         id: format!("local-rust-{hash:016x}"),
+        added: Local::now().timestamp(),
         title: path
             .file_stem()
             .unwrap_or_default()
@@ -729,6 +931,7 @@ fn describe(path: PathBuf, cache: Option<&Path>) -> Track {
             if let Some(album) = tag.album().filter(|v| !v.trim().is_empty()) {
                 track.album = album.into_owned();
             }
+            track.genre = tag.genre().map(|g| g.into_owned()).unwrap_or_default();
             if let Some(directory) = cache {
                 for picture in tag.pictures() {
                     if let Some(cover) = cache_picture(directory, picture.data()) {
@@ -737,6 +940,16 @@ fn describe(path: PathBuf, cache: Option<&Path>) -> Track {
                     }
                 }
             }
+        }
+    }
+    if track.artist == "未知歌手" {
+        if let Some((who, name)) = track
+            .title
+            .split_once(" - ")
+            .filter(|(a, t)| !a.trim().is_empty() && !t.trim().is_empty())
+        {
+            track.artist = who.trim().to_owned();
+            track.title = name.trim().to_owned();
         }
     }
     track
@@ -787,16 +1000,18 @@ fn import_at(paths: Vec<PathBuf>, directory: Option<&Path>) -> Vec<Track> {
         .and_then(|d| read_json(&d.join("state.json")).ok())
         .and_then(|v| decode_native(v).ok())
     {
+        let existing = state
+            .tracks
+            .iter()
+            .filter_map(|t| {
+                let path = t.path.as_ref()?;
+                let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+                Some((path_key(&canonical), &t.id))
+            })
+            .collect::<std::collections::HashMap<_, _>>();
         for track in &mut tracks {
-            if let Some(path) = &track.path {
-                if let Some(existing) = state.tracks.iter().find(|old| {
-                    old.path.as_ref().is_some_and(|p| {
-                        path_key(&fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
-                            == path_key(path)
-                    })
-                }) {
-                    track.id = existing.id.clone();
-                }
+            if let Some(id) = track.path.as_ref().and_then(|p| existing.get(&path_key(p))) {
+                track.id = (*id).clone()
             }
         }
     }
@@ -808,7 +1023,7 @@ pub fn import(paths: Vec<PathBuf>) -> Vec<Track> {
     import_at(paths, directory.as_deref())
 }
 
-fn timestamp(text: &str) -> Option<f32> {
+pub(crate) fn timestamp(text: &str) -> Option<f32> {
     let parts: Vec<_> = text.trim().split(':').collect();
     if !(2..=3).contains(&parts.len()) {
         return None;
@@ -834,70 +1049,18 @@ fn timestamp(text: &str) -> Option<f32> {
     }
 }
 
-fn without_word_times(text: &str) -> String {
-    let mut output = String::new();
-    let mut rest = text;
-    while let Some(start) = rest.find('<') {
-        output.push_str(&rest[..start]);
-        let tail = &rest[start + 1..];
-        if let Some(end) = tail.find('>') {
-            if timestamp(&tail[..end]).is_some() {
-                rest = &tail[end + 1..];
-                continue;
-            }
-        }
-        output.push('<');
-        rest = tail;
-    }
-    output.push_str(rest);
-    output
-}
-
 pub fn parse_lrc(text: &str) -> Vec<(f32, String)> {
-    let text = text.trim_start_matches('\u{feff}');
-    let mut offset = 0.0f32;
-    for line in text.lines() {
-        let lower = line.trim().to_ascii_lowercase();
-        if let Some(value) = lower
-            .strip_prefix("[offset:")
-            .and_then(|s| s.strip_suffix(']'))
-        {
-            if let Ok(ms) = value.trim().parse::<f32>() {
-                if ms.is_finite() {
-                    offset = (ms / 1000.0).clamp(-3600.0, 3600.0);
-                }
-            }
-        }
-    }
-    let mut lines = Vec::new();
-    for line in text.lines() {
-        let mut rest = line.trim();
-        let mut times = Vec::new();
-        while let Some(tail) = rest.strip_prefix('[') {
-            let Some(end) = tail.find(']') else {
-                break;
-            };
-            if let Some(time) = timestamp(&tail[..end]) {
-                times.push(time);
-            }
-            rest = &tail[end + 1..];
-        }
-        let content = without_word_times(rest.trim());
-        if content.trim().is_empty() {
-            continue;
-        }
-        for time in times {
-            lines.push(((time + offset).max(0.0), content.clone()));
-        }
-    }
-    lines.sort_by(|a, b| a.0.total_cmp(&b.0));
-    lines.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
-    lines
+    crate::lyrics::parse(text).lines
 }
-
-pub fn read_lrc(path: &Path) -> Vec<(f32, String)> {
+pub(crate) fn lyric_text(path: &Path) -> Option<String> {
     read_bounded(path, MAX_LRC_BYTES)
-        .map(|bytes| parse_lrc(&decode_text(&bytes)))
+        .ok()
+        .map(|bytes| decode_text(&bytes))
+}
+#[cfg(test)]
+pub fn read_lrc(path: &Path) -> Vec<(f32, String)> {
+    lyric_text(path)
+        .map(|text| parse_lrc(&text))
         .unwrap_or_default()
 }
 
@@ -937,8 +1100,11 @@ mod tests {
 
     // Small PCM fixture generated entirely offline. The payload is digital silence.
     fn silent_wav(path: &Path) {
+        silent_wav_for(path, 1)
+    }
+    fn silent_wav_for(path: &Path, seconds: u32) {
         let sample_rate = 8_000u32;
-        let data_len = sample_rate * 2;
+        let data_len = sample_rate * 2 * seconds;
         let mut bytes = Vec::with_capacity((44 + data_len) as usize);
         bytes.extend_from_slice(b"RIFF");
         bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
@@ -964,7 +1130,12 @@ mod tests {
         let wav = dir.0.join("silent.wav");
         silent_wav(&wav);
         let mut audio = crate::audio::Audio::new();
-        audio.play(&wav, 0.0).expect("default audio output");
+        let mut job = crate::streaming::Job::start(describe(wav, None));
+        let prepared = crate::streaming::test_http::wait(&mut job).expect("WAV decoder");
+        assert!(prepared.id.is_none());
+        audio
+            .buffered(prepared.stream, 0.)
+            .expect("default audio output");
         let deadline = Instant::now() + Duration::from_secs(5);
         while audio.position() < 0.05 && Instant::now() < deadline {
             audio.tick();
@@ -983,6 +1154,177 @@ mod tests {
         }
         assert!(audio.finished());
         audio.stop();
+    }
+
+    #[test]
+    #[ignore = "needs a system audio device, plays only generated silent WAV files"]
+    fn play_all_skips_missing_first_file_and_crossfades_local_tracks() {
+        use std::time::{Duration, Instant};
+        let dir = Temp::new();
+        let mut tracks = Vec::new();
+        for file in ["unreadable.mp3", "first.wav", "second.wav"] {
+            let path = dir.0.join(file);
+            if file.ends_with("wav") {
+                silent_wav_for(&path, 3)
+            }
+            tracks.push(describe(path, None))
+        }
+        let ids = tracks.iter().map(|t| t.id.clone()).collect::<Vec<_>>();
+        let mut app = crate::model::Music::from_state(
+            State {
+                tracks,
+                auto_lyrics: false,
+                fade: 0.6,
+                ..Default::default()
+            },
+            None,
+        );
+        let previous = app.s.queue.clone();
+        app.play_set(ids.clone());
+        assert_eq!(app.s.queue, previous, "pending decoder replaced queue");
+        let until = Instant::now() + Duration::from_secs(9);
+        while !app.loaded {
+            app.tick_playback();
+            assert!(Instant::now() < until, "first playable song never started");
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        assert_eq!(app.current().id, ids[1]);
+        assert_eq!(app.s.queue, ids[1..]);
+        assert_eq!(app.s.log.len(), 1);
+        app.tick_playback();
+        app.toggle();
+        assert!(!app.audio.playing());
+        app.seek(2.1);
+        app.toggle();
+        while app.current().id == ids[1] {
+            app.tick_playback();
+            assert!(Instant::now() < until, "next source never started");
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        assert_eq!(app.current().id, ids[2]);
+        assert_eq!(app.s.log.len(), 2);
+        assert_eq!(app.s.recent, [ids[2].clone(), ids[1].clone()]);
+        assert!(app.audio.playing());
+        assert!(app.playback.failed.is_none());
+        assert!(app.current().service_id.is_none());
+        app.stop()
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg and its common encoders, converts only generated digital silence"]
+    fn silent_local_formats_decode_and_seek_to_real_frames() {
+        use rodio::Source;
+        use std::time::{Duration, Instant};
+        let dir = Temp::new();
+        let wav = dir.0.join("silence.wav");
+        silent_wav_for(&wav, 2);
+        for (ext, codec) in [
+            ("mp3", "libmp3lame"),
+            ("flac", "flac"),
+            ("aiff", "pcm_s16be"),
+            ("ogg", "libvorbis"),
+            ("m4a", "aac"),
+            ("aac", "aac"),
+            ("opus", "libopus"),
+            ("webm", "libopus"),
+            ("wma", "wmav2"),
+            ("wv", "wavpack"),
+        ] {
+            let path = dir.0.join(format!("静音 测试.{ext}"));
+            let mut cmd = std::process::Command::new(crate::broadcast::decoder_path());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            let status = cmd
+                .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-i"])
+                .arg(&wav)
+                .args([
+                    "-ac",
+                    "2",
+                    "-ar",
+                    if codec == "libopus" { "48000" } else { "44100" },
+                    "-c:a",
+                    codec,
+                ])
+                .arg(&path)
+                .status()
+                .expect("local encoder");
+            assert!(status.success(), "test fixture {ext}");
+            let mut items = import_into(vec![path], None);
+            let song = items
+                .pop()
+                .unwrap_or_else(|| panic!("unrecognized file {ext}"));
+            let mut job = crate::streaming::Job::start(song);
+            let prepared = crate::streaming::test_http::wait(&mut job)
+                .unwrap_or_else(|e| panic!("{ext} could not decode: {e}"));
+            assert!(prepared.id.is_none());
+            let mut source = prepared.stream;
+            let length = source.total_duration().unwrap_or_default().as_secs_f32();
+            eprintln!("local {ext}, {length:.3}s, {}Hz", source.sample_rate());
+            assert!(
+                (1.8..2.3).contains(&length),
+                "duration for {ext} was {length}s"
+            );
+            source.try_seek(Duration::from_millis(500)).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while source.clock.position() < 0.65 {
+                let sample = source.next().unwrap_or_else(|| {
+                    panic!("no samples after {ext} seek {:?}", source.clock.error())
+                });
+                assert!(sample.is_finite() && sample.abs() < 0.02);
+                if source.clock.buffering() {
+                    std::thread::sleep(Duration::from_millis(1))
+                }
+                assert!(Instant::now() < deadline, "{ext} seek timed out");
+            }
+            assert!(source.clock.error().is_none());
+        }
+    }
+
+    #[test]
+    fn saved_profile_retains_selected_catalog_rows_without_caching_searches_or_signed_queries() {
+        let dir = Temp::new();
+        let mut state = State {
+            private: true,
+            ..Default::default()
+        };
+        for n in 1..=8 {
+            state.tracks.push(Track {
+                id: format!("netease-{n}"),
+                catalog_only: n != 1,
+                artwork: "https://p1.music.126.net/cover.jpg?ignored=temp#fragment".into(),
+                ..Default::default()
+            });
+        }
+        state.liked.push("netease-2".into());
+        state.playlists.push(Playlist {
+            name: "测试".into(),
+            ids: vec!["netease-3".into()],
+        });
+        state.queue.push("netease-4".into());
+        state.charts.insert(
+            0,
+            crate::online::Snapshot {
+                ids: vec!["netease-5".into()],
+                ..Default::default()
+            },
+        );
+        state.log.push((1000, "netease-6".into()));
+        state
+            .lyrics_preferences
+            .insert("netease-7".into(), Default::default());
+        write_state(&dir.0, &state).unwrap();
+        let next = load_at(&dir.0, None).unwrap();
+        assert_eq!(state.tracks.len(), 8);
+        assert_eq!(next.tracks.len(), 7);
+        assert_eq!(next.tracks.iter().filter(|t| !t.catalog_only).count(), 1);
+        assert!(!next.tracks.iter().any(|t| t.id == "netease-8"));
+        assert!(next
+            .tracks
+            .iter()
+            .all(|t| t.artwork == "https://p1.music.126.net/cover.jpg"));
     }
 
     fn png_fixture() -> Vec<u8> {
@@ -1125,6 +1467,7 @@ mod tests {
             art: 19,
             demo: None,
             lyrics: Some(dir.0.join("sample.lrc")),
+            ..Default::default()
         }];
         state.liked = vec!["song-a".into(), "unavailable-preserved".into()];
         state.playlists = vec![Playlist {
@@ -1327,9 +1670,11 @@ mod tests {
     #[test]
     fn native_round_trip_and_corrupt_state_cannot_be_overwritten() {
         let dir = Temp::new();
-        let mut state = State::default();
-        state.liked = vec!["missing-preserved".into()];
-        state.volume = 0.37;
+        let state = State {
+            liked: vec!["missing-preserved".into()],
+            volume: 0.37,
+            ..Default::default()
+        };
         write_state(&dir.0, &state).unwrap();
         let loaded = load_at(&dir.0, None).unwrap();
         assert_eq!(loaded.liked, state.liked);
@@ -1343,6 +1688,46 @@ mod tests {
         );
     }
 
+    #[test]
+    fn migrates_real_counters_and_rank_order_without_retired_sources() {
+        let tmp = Temp::new();
+        let data = json!({"version":1,"playback":{"trackId":"audius-0","queue":["audius-0","1"]},
+            "onlineTracks":[{"id":"audius-0"},{"id":"netease-80"},{"id":"netease-4"}],
+            "dayLog":[{"d":"2025-01-01","id":"1"},{"d":"2025-01-02","id":"audius-0"}],
+            "playStats":{"genres":{"民谣":2},"artists":{"歌手":2},"hours":[0,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]},
+            "playlists":[{"id":"p-online-1","title":"旧歌单"},{"id":"user","title":"我的","trackIds":["audius-0","1"]}],
+            "chartSnapshots":{"19723756":{"date":"2025-01-02","ranks":{"netease-4":2,"netease-80":1,"audius-0":3}}}
+        });
+        let s = migrate_electron(&data, &tmp.0).unwrap();
+        assert_eq!(s.charts[&0].ids, ["netease-80", "netease-4"]);
+        assert_eq!(s.queue, ["1"]);
+        assert_eq!(s.playlists.len(), 1);
+        assert_eq!(s.playlists[0].ids, ["1"]);
+        assert!(s.current.is_none());
+        assert!(s.imported_stats.unknown_time(0));
+        assert!(!s.imported_stats.unknown_time(1));
+        assert_eq!(s.imported_stats.hours[1], 2);
+        assert_eq!(s.imported_stats.artists["歌手"], 2);
+        assert_eq!(s.imported_stats.genres["民谣"], 2);
+        write_state(&tmp.0, &s).unwrap();
+        let reloaded = load_at(&tmp.0, None).unwrap();
+        assert_eq!(reloaded.charts[&0].ids, s.charts[&0].ids);
+        assert_eq!(reloaded.imported_stats.hours[1], 2);
+    }
+    #[test]
+    fn legacy_audio_settings_keep_muted_volume_and_disabled_curve() {
+        let dir = Temp::new();
+        let input = json!({"version":1,"playback":{"trackId":"2","queue":[],"volume":0.4,"muted":true},
+            "equalizer":{"enabled":false,"gains":[1.5,0,-1,0,3]},
+            "settings":{"fx":"3d","crossfade":false}});
+        let state = migrate_electron(&input, &dir.0).unwrap();
+        assert!(state.muted && state.queue_initialized && !state.eq_enabled);
+        assert_eq!(state.volume, 0.4);
+        assert_eq!(state.fade, 0.);
+        assert_eq!(state.effect, 4);
+        assert_eq!(state.eq[0], 1.5);
+        assert_eq!(state.tracks[0].title, crate::online::demos()[1].title);
+    }
     #[test]
     fn readonly_electron_migration_preserves_ids_and_runs_once() {
         let dir = Temp::new();
@@ -1397,11 +1782,13 @@ mod tests {
 
     #[test]
     fn normalize_retains_unavailable_references_and_clamps_controls() {
-        let mut state = State::default();
-        state.liked = vec!["unavailable".into(), "unavailable".into()];
-        state.volume = f32::NAN;
-        state.fade = 99.0;
-        state.eq = [100.0, -100.0, f32::INFINITY, 0.0, 2.0];
+        let mut state = State {
+            liked: vec!["unavailable".into(), "unavailable".into()],
+            volume: f32::NAN,
+            fade: 99.,
+            eq: [100., -100., f32::INFINITY, 0., 2.],
+            ..Default::default()
+        };
         normalize(&mut state);
         assert_eq!(state.liked, vec!["unavailable"]);
         assert_eq!(state.volume, 0.68);

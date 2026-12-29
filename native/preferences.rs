@@ -170,16 +170,18 @@ pub fn settings(ui: &mut Ui, art: &Art, p: Palette, app: &mut Music) {
     );
     if art.ib(
         ui,
-        if app.muted { "volume-mute" } else { "volume" },
-        589.0,
-        283.0,
+        if app.s.muted { "volume-mute" } else { "volume" },
+        (589.0, 283.0),
         18.0,
-        if app.muted { ACC } else { p.faint },
+        if app.s.muted { ACC } else { p.faint },
         "切换静音",
     ) {
         app.mute();
     }
     let mut volume = app.s.volume;
+    ui.spacing_mut().slider_width = 317.;
+    ui.visuals_mut().slider_trailing_fill = true;
+    ui.visuals_mut().selection.bg_fill = ACC;
     if ui
         .put(
             area(282.0, 301.0, 322.0, 23.0),
@@ -198,15 +200,16 @@ pub fn settings(ui: &mut Ui, art: &Art, p: Palette, app: &mut Music) {
         12.0,
         p.faint,
     );
+    let mut private = app.s.private;
     if toggle(
         ui,
         p,
         569.0,
         339.0,
-        &mut app.s.private,
-        "不记录本次收听历史",
+        &mut private,
+        "暂停听歌记录、搜索历史和歌词自动匹配",
     ) {
-        changed = true;
+        app.set_private(private);
     }
     label(ui, 282.0, 402.0, "交叉淡变", 13.0, p.grey);
     label(
@@ -232,7 +235,7 @@ pub fn settings(ui: &mut Ui, art: &Art, p: Palette, app: &mut Music) {
         ui,
         282.0,
         451.0,
-        "0 秒为关闭 · 适用于本地歌曲衔接",
+        "0 秒关闭 · 支持本地及可预载在线歌曲",
         11.0,
         p.faint,
     );
@@ -296,10 +299,35 @@ pub fn settings(ui: &mut Ui, art: &Art, p: Palette, app: &mut Music) {
         p.faint,
     ) {
         app.s.eq = [0.0; 5];
+        app.s.eq_enabled = true;
+        app.s.effect = 0;
+        app.audio.set_effect(0);
         app.audio.set_eq(app.s.eq);
         changed = true;
     }
-    label(ui, 1054.0, 212.0, "五段频率增益", 12.0, p.faint);
+    label(ui, 1054.0, 211.0, "五段频率增益", 12.0, p.faint);
+    if toggle(
+        ui,
+        p,
+        1145.,
+        201.,
+        &mut app.s.eq_enabled,
+        "保留曲线，切换均衡器",
+    ) {
+        app.audio
+            .set_eq(if app.s.eq_enabled { app.s.eq } else { [0.; 5] });
+        changed = true;
+    }
+    if art::pill(
+        ui,
+        area(1202., 197., 174., 29.),
+        &format!("音效  ·  {}  ›", crate::audio::EFFECTS[app.s.effect]),
+        p.raised,
+        p.ink,
+    ) {
+        app.show(Panel::Eq)
+    }
+    ui.spacing_mut().slider_width = 123.;
     let mut eq_changed = false;
     for (i, name) in ["60Hz", "250Hz", "1kHz", "4kHz", "12kHz"]
         .iter()
@@ -334,13 +362,7 @@ pub fn settings(ui: &mut Ui, art: &Art, p: Palette, app: &mut Music) {
             p.grey,
         );
     }
-    let presets = [
-        ("原声", [0.0, 0.0, 0.0, 0.0, 0.0]),
-        ("流行", [2.0, 1.0, 0.0, 1.0, 2.0]),
-        ("摇滚", [4.0, 2.0, -1.0, 2.0, 4.0]),
-        ("人声", [-2.0, 1.0, 3.0, 2.0, -1.0]),
-        ("夜间", [-3.0, -1.0, 1.0, 0.0, -3.0]),
-    ];
+    let presets = crate::audio::EQ_PRESETS;
     for (i, (name, gains)) in presets.iter().enumerate() {
         let selected = app
             .s
@@ -360,6 +382,7 @@ pub fn settings(ui: &mut Ui, art: &Art, p: Palette, app: &mut Music) {
         }
     }
     if eq_changed {
+        app.s.eq_enabled = true;
         app.audio.set_eq(app.s.eq);
         changed = true;
     }
@@ -375,15 +398,30 @@ pub fn settings(ui: &mut Ui, art: &Art, p: Palette, app: &mut Music) {
     ) {
         ui.ctx().request_repaint();
     }
+    label(ui, 282., 579., "自动匹配歌词", 14., p.ink);
+    let mut automatic = app.s.auto_lyrics;
+    if toggle(
+        ui,
+        p,
+        569.,
+        568.,
+        &mut automatic,
+        "缺少本地歌词时使用歌曲信息匹配，私密模式下暂停",
+    ) {
+        app.set_auto_lyrics(automatic)
+    }
     label(
         ui,
         282.0,
-        570.0,
-        "在其他窗口上方显示当前歌词",
+        609.0,
+        if app.s.private {
+            "私密模式已暂停匹配"
+        } else {
+            "歌词颜色"
+        },
         12.0,
-        p.faint,
+        p.grey,
     );
-    label(ui, 282.0, 603.0, "歌词颜色", 13.0, p.grey);
     let colors = [
         [255, 255, 255],
         [255, 103, 78],
@@ -391,9 +429,11 @@ pub fn settings(ui: &mut Ui, art: &Art, p: Palette, app: &mut Music) {
         [113, 203, 187],
         [119, 175, 225],
         [187, 162, 223],
+        [244, 144, 184],
+        [144, 218, 133],
     ];
     for (i, color) in colors.iter().enumerate() {
-        let center = pos2(294.0 + i as f32 * 53.0, 631.0);
+        let center = pos2(294.0 + i as f32 * 38.0, 636.0);
         let selected = app.s.lyric_color == *color;
         ui.painter().circle_filled(
             center,
@@ -412,9 +452,21 @@ pub fn settings(ui: &mut Ui, art: &Art, p: Palette, app: &mut Music) {
             changed = true;
         }
     }
-    let preview = area(282.0, 657.0, 322.0, 73.0);
+    ui.scope_builder(
+        UiBuilder::new().max_rect(area(580., 625., 24., 22.)),
+        |ui| {
+            if ui
+                .color_edit_button_srgb(&mut app.s.lyric_color)
+                .on_hover_text("自定义颜色")
+                .changed()
+            {
+                changed = true
+            }
+        },
+    );
+    let preview = area(282.0, 663.0, 322.0, 67.0);
     rect(ui, preview, 8, rgb(0x171b22));
-    let position = app.position();
+    let position = app.lyric_time();
     let lyric = app
         .lyrics
         .iter()
@@ -457,7 +509,14 @@ pub fn settings(ui: &mut Ui, art: &Art, p: Palette, app: &mut Music) {
         app.show(Panel::Lyrics);
     }
 
-    label(ui, 668.0, 546.0, "在指定时间后自动暂停播放", 12.0, p.faint);
+    label(
+        ui,
+        668.0,
+        546.0,
+        "结束前 5 秒逐渐降低音量，到时暂停",
+        12.0,
+        p.faint,
+    );
     let remaining = app
         .sleep
         .map(|end| end.saturating_duration_since(Instant::now()).as_secs());

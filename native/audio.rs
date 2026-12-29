@@ -1,9 +1,6 @@
 //! Native playback and signal processing. The output device is opened lazily.
-use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
+use rodio::{OutputStream, OutputStreamHandle, Sink, Source};
 use std::f32::consts::PI;
-use std::fs::File;
-use std::io::BufReader;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -13,6 +10,8 @@ const FFT_SIZE: usize = 2048;
 
 struct Controls {
     volume: AtomicU32,
+    effect: AtomicU32,
+    sleep_gain: AtomicU32,
     eq: Mutex<[f32; 5]>,
     eq_revision: AtomicU64,
 }
@@ -21,6 +20,8 @@ impl Controls {
     fn new() -> Self {
         Self {
             volume: AtomicU32::new(0.68_f32.to_bits()),
+            effect: AtomicU32::new(0),
+            sleep_gain: AtomicU32::new(1f32.to_bits()),
             eq: Mutex::new([0.0; 5]),
             eq_revision: AtomicU64::new(0),
         }
@@ -55,9 +56,9 @@ struct Retiring {
 }
 
 #[derive(Clone)]
-enum Restart {
-    File(PathBuf),
-    Demo { id: usize, seconds: f32 },
+struct Restart {
+    id: usize,
+    seconds: f32,
 }
 
 pub struct Audio {
@@ -104,16 +105,6 @@ impl Audio {
         self.handle.as_ref().ok_or_else(|| "音频设备不可用".into())
     }
 
-    pub fn play(&mut self, path: &Path, fade: f32) -> Result<(), String> {
-        let file = File::open(path).map_err(|e| format!("无法打开音频文件：{e}"))?;
-        let source = Decoder::new(BufReader::new(file))
-            .map_err(|e| format!("无法解码音频文件：{e}"))?
-            .convert_samples::<f32>();
-        self.start(source, finite(fade, 0.0).clamp(0.0, 12.0))?;
-        self.restart = Some(Restart::File(path.to_owned()));
-        Ok(())
-    }
-
     pub fn demo(&mut self, id: usize, seconds: f32, fade: f32) -> Result<(), String> {
         if id >= RECIPES.len() {
             return Err("演示曲目编号应为 0 到 5".into());
@@ -125,7 +116,7 @@ impl Audio {
             DemoSource::new(id, seconds),
             finite(fade, 0.0).clamp(0.0, 12.0),
         )?;
-        self.restart = Some(Restart::Demo { id, seconds });
+        self.restart = Some(Restart { id, seconds });
         Ok(())
     }
 
@@ -134,6 +125,12 @@ impl Audio {
         source: impl Source<Item = f32> + Send + 'static,
     ) -> Result<(), String> {
         self.start(source, 0.12)?;
+        self.restart = None;
+        Ok(())
+    }
+
+    pub fn buffered(&mut self, source: crate::streaming::Stream, fade: f32) -> Result<(), String> {
+        self.start(source, fade)?;
         self.restart = None;
         Ok(())
     }
@@ -163,6 +160,7 @@ impl Audio {
         // Set up a new sink completely before replacing the previous source.
         sink.pause();
         sink.append(processor);
+        self.clear_retiring();
         if let Some(previous) = self.current.take() {
             let seconds = if fade > 0.0 { fade } else { 0.025 };
             previous.envelope.set(0.0, seconds);
@@ -230,12 +228,9 @@ impl Audio {
             return Err("播放位置必须是有限数值".into());
         }
         if self.current.as_ref().is_some_and(|p| p.sink.empty()) {
-            let restart = self.restart.clone().ok_or("已结束的直播流无法重新定位")?;
+            let restart = self.restart.clone().ok_or("播放已结束，请重新播放后定位")?;
             let resume = self.requested_playing;
-            match restart {
-                Restart::File(path) => self.play(&path, 0.0)?,
-                Restart::Demo { id, seconds } => self.demo(id, seconds, 0.0)?,
-            }
+            self.demo(restart.id, restart.seconds, 0.)?;
             if !resume {
                 if let Some(current) = &self.current {
                     current.sink.pause();
@@ -271,6 +266,16 @@ impl Audio {
         );
     }
 
+    pub fn set_effect(&self, effect: usize) {
+        self.controls
+            .effect
+            .store(effect.min(4) as u32, Ordering::Release)
+    }
+    pub fn set_sleep_gain(&self, gain: f32) {
+        self.controls
+            .sleep_gain
+            .store(gain.clamp(0., 1.).to_bits(), Ordering::Relaxed)
+    }
     /// Gains are in decibels at 60, 250, 1000, 4000 and 12000 Hz.
     pub fn set_eq(&mut self, gains: [f32; 5]) {
         if let Ok(mut eq) = self.controls.eq.lock() {
@@ -417,7 +422,194 @@ impl Biquad {
     }
 }
 
+pub const EQ_PRESETS: [(&str, [f32; 5]); 5] = [
+    ("原声", [0.; 5]),
+    ("流行", [-1., 2., 3., 2., -1.]),
+    ("摇滚", [4., 2., -1., 2., 4.]),
+    ("人声", [-1., -0.5, 3., 2., 1.]),
+    ("夜间", [3., 1., -1., -2., -3.]),
+];
+pub const EFFECTS: [&str; 5] = ["关闭", "现场", "纯净人声", "重低音", "3D 环绕"];
+
+impl Biquad {
+    fn highpass(hz: f32, rate: u32) -> Self {
+        let omega = 2. * PI * hz / (rate.max(8000) as f32);
+        let c = omega.cos();
+        let a = omega.sin() * std::f32::consts::FRAC_1_SQRT_2;
+        let b0 = (1. + c) / (2. * (1. + a));
+        Self {
+            b0,
+            b1: -2. * b0,
+            b2: b0,
+            a1: -2. * c / (1. + a),
+            a2: (1. - a) / (1. + a),
+            ..Default::default()
+        }
+    }
+    fn low_shelf(hz: f32, db: f32, rate: u32) -> Self {
+        let omega = 2. * PI * hz / (rate.max(8000) as f32);
+        let a = 10f32.powf(db / 40.);
+        let c = omega.cos();
+        let slope = omega.sin() * (2. * a).sqrt();
+        let u = a + 1.;
+        let v = a - 1.;
+        let den = u + v * c + slope;
+        Self {
+            b0: a * (u - v * c + slope) / den,
+            b1: 2. * a * (v - u * c) / den,
+            b2: a * (u - v * c - slope) / den,
+            a1: -2. * (v + u * c) / den,
+            a2: (u + v * c - slope) / den,
+            ..Default::default()
+        }
+    }
+}
+struct FxChannel {
+    high: Biquad,
+    mid: Biquad,
+    shelf: Biquad,
+    bass: Biquad,
+    room: Vec<f32>,
+    cursor: usize,
+    delay: usize,
+    level: f32,
+    attack: f32,
+    release: f32,
+}
+impl FxChannel {
+    fn new(rate: u32, ch: usize) -> Self {
+        let mut mid = Biquad::default();
+        mid.peaking(2800., 3.5, rate.max(8000));
+        let mut bass = Biquad::default();
+        bass.peaking(55., 4., rate.max(8000));
+        let r = rate.max(8000) as f32;
+        Self {
+            high: Biquad::highpass(180., rate),
+            mid,
+            shelf: Biquad::low_shelf(90., 7., rate),
+            bass,
+            room: vec![0.; (r * if ch % 2 == 0 { 0.083 } else { 0.091 }) as usize],
+            cursor: 0,
+            delay: (r * if ch % 2 == 0 { 0.037 } else { 0.043 }) as usize,
+            level: 0.,
+            attack: 1. - (-1. / (r * 0.004)).exp(),
+            release: 1. - (-1. / (r * 0.24)).exp(),
+        }
+    }
+    fn clear(&mut self) {
+        self.room.fill(0.);
+        self.cursor = 0;
+        self.level = 0.;
+        for b in [
+            &mut self.high,
+            &mut self.mid,
+            &mut self.shelf,
+            &mut self.bass,
+        ] {
+            b.z1 = 0.;
+            b.z2 = 0.
+        }
+    }
+    fn compress(&mut self, v: f32) -> f32 {
+        let amp = v.abs();
+        self.level += (amp - self.level)
+            * if amp > self.level {
+                self.attack
+            } else {
+                self.release
+            };
+        let excess = (self.level - 0.48).max(0.);
+        v / (1. + excess * 1.55)
+    }
+    fn process(&mut self, v: f32, mode: u32, pan: f32) -> f32 {
+        let sample = match mode {
+            1 => {
+                let k = self.cursor;
+                let echo = self.room[k];
+                let early = self.room[(k + self.room.len() - self.delay) % self.room.len()];
+                self.room[k] = (v + 0.42 * echo + 0.19 * early).clamp(-2., 2.);
+                self.cursor = (k + 1) % self.room.len();
+                0.87 * v + 0.21 * early + 0.13 * echo
+            }
+            2 => self.mid.sample(self.high.sample(v)),
+            3 => self.bass.sample(self.shelf.sample(v)),
+            4 => return v * (1. + pan).sqrt(),
+            _ => return v,
+        };
+        self.compress(sample)
+    }
+}
+/// All delay lines are allocated at source construction. Presets fade through
+/// dry audio to avoid abrupt jumps. No mutex or allocation per output sample.
+struct Effects {
+    mode: u32,
+    target: u32,
+    wet: f32,
+    step: f32,
+    pan: f32,
+    phase: f32,
+    delta: f32,
+    units: Vec<FxChannel>,
+}
+impl Effects {
+    fn new(rate: u32, channels: usize) -> Self {
+        Self {
+            mode: 0,
+            target: 0,
+            wet: 0.,
+            step: 1. / (rate.max(1) as f32 * 0.012),
+            pan: 0.,
+            phase: 0.,
+            delta: 2. * PI * 0.12 / rate.max(1) as f32,
+            units: (0..channels).map(|i| FxChannel::new(rate, i)).collect(),
+        }
+    }
+    fn clear(&mut self) {
+        self.wet = 0.;
+        self.phase = 0.;
+        self.pan = 0.;
+        for unit in &mut self.units {
+            unit.clear()
+        }
+    }
+    fn advance(&mut self) {
+        if self.mode != self.target {
+            self.wet = (self.wet - self.step).max(0.);
+            if self.wet == 0. {
+                self.clear();
+                self.mode = self.target;
+            }
+        }
+        if self.mode == 0 {
+            return;
+        }
+        if self.mode == self.target {
+            self.wet = (self.wet + self.step).min(1.)
+        }
+        if self.mode == 4 && self.units.len() > 1 {
+            self.pan = self.phase.sin() * 0.65;
+            self.phase += self.delta;
+            if self.phase > 2. * PI {
+                self.phase -= 2. * PI
+            }
+        }
+    }
+    fn sample(&mut self, channel: usize, input: f32) -> f32 {
+        if self.mode == 0 {
+            return input;
+        }
+        let pan = match channel {
+            0 => -self.pan,
+            1 => self.pan,
+            _ => 0.,
+        };
+        let wet = self.units[channel].process(input, self.mode, pan);
+        input + (wet - input) * self.wet
+    }
+}
+
 struct Processor<S> {
+    effects: Effects,
     source: S,
     controls: Arc<Controls>,
     envelope: Arc<Envelope>,
@@ -459,6 +651,7 @@ impl<S: Source<Item = f32>> Processor<S> {
             channel: 0,
             frames: 0,
             eq_revision: u64::MAX,
+            effects: Effects::new(rate, channels),
             envelope_revision: u64::MAX,
             filters: vec![[Biquad::default(); 5]; channels],
             gain: 0.0,
@@ -473,6 +666,7 @@ impl<S: Source<Item = f32>> Processor<S> {
     }
 
     fn update_controls(&mut self) {
+        self.effects.target = self.controls.effect.load(Ordering::Acquire);
         let revision = self.envelope.revision.load(Ordering::Acquire);
         if revision != self.envelope_revision {
             self.envelope_revision = revision;
@@ -506,6 +700,7 @@ impl<S: Source<Item = f32>> Iterator for Processor<S> {
                 self.rate = rate;
                 self.channels = channels;
                 self.filters = vec![[Biquad::default(); 5]; channels];
+                self.effects = Effects::new(rate, channels);
                 self.eq_revision = u64::MAX;
                 self.volume_alpha = 1.0 - (-1.0 / (rate as f32 * 0.02)).exp();
                 self.samples.clear();
@@ -513,7 +708,9 @@ impl<S: Source<Item = f32>> Iterator for Processor<S> {
             if self.frames % 128 == 0 {
                 self.update_controls();
             }
-            let target_volume = f32::from_bits(self.controls.volume.load(Ordering::Relaxed));
+            self.effects.advance();
+            let target_volume = f32::from_bits(self.controls.volume.load(Ordering::Relaxed))
+                * f32::from_bits(self.controls.sleep_gain.load(Ordering::Relaxed));
             self.volume += (target_volume - self.volume) * self.volume_alpha;
             if self.remaining > 0 {
                 self.gain += self.increment;
@@ -527,6 +724,7 @@ impl<S: Source<Item = f32>> Iterator for Processor<S> {
         for filter in &mut self.filters[self.channel] {
             value = filter.sample(value);
         }
+        value = self.effects.sample(self.channel, value);
         value = (value * self.gain * self.volume).clamp(-1.0, 1.0);
         self.mono += value / self.channels as f32;
         self.channel += 1;
@@ -571,6 +769,7 @@ impl<S: Source<Item = f32>> Source for Processor<S> {
         self.channel = 0;
         self.mono = 0.0;
         self.filters.fill([Biquad::default(); 5]);
+        self.effects.clear();
         self.eq_revision = u64::MAX;
         self.gain = 0.0;
         self.envelope_revision = u64::MAX;
@@ -618,7 +817,7 @@ fn analyse(samples: &[f32], rate: u32) -> [f32; 32] {
         }
         length *= 2;
     }
-    let high = (rate as f32 * 0.48).min(16000.0).max(31.0);
+    let high = (rate as f32 * 0.48).clamp(31.0, 16000.0);
     std::array::from_fn(|i| {
         let low_hz = 30.0 * (high / 30.0).powf(i as f32 / 32.0);
         let high_hz = 30.0 * (high / 30.0).powf((i + 1) as f32 / 32.0);
@@ -861,7 +1060,7 @@ impl DemoSource {
         } else {
             8
         };
-        if step % every == 0 {
+        if step.is_multiple_of(every) {
             let degree = (self.rand(index, "d") * 5.0) as i32;
             let octave = if self.rand(index, "o") > 0.72 { 12 } else { 0 };
             let note = self.note(chord[degree as usize % 4] + degree + octave);
@@ -1060,6 +1259,54 @@ mod tests {
         Processor::new(source, controls, envelope, Arc::new(Mutex::new([0.0; 32])))
     }
 
+    #[test]
+    fn effect_response_and_seek_reset() {
+        for rate in [8000, 44100, 48000] {
+            for mode in 0..=4 {
+                let mut fx = Effects::new(rate, 2);
+                fx.target = mode;
+                let mut tail = 0f32;
+                let mut left = 0.;
+                let mut right = 0.;
+                for i in 0..rate {
+                    fx.advance();
+                    let input = if mode == 1 {
+                        if i == rate / 8 {
+                            0.2
+                        } else {
+                            0.
+                        }
+                    } else {
+                        0.04
+                    };
+                    left = fx.sample(0, input);
+                    right = fx.sample(1, input);
+                    assert!(left.is_finite() && right.is_finite());
+                    if i > rate / 8 + 1 {
+                        tail = tail.max(left.abs())
+                    }
+                }
+                match mode {
+                    0 => assert_eq!(left, 0.04),
+                    1 => assert!(tail > 0.01),
+                    2 => assert!(left.abs() < 0.0001),
+                    3 => assert!(left > 0.065),
+                    4 => assert!(left < 0.04 && right > 0.04),
+                    _ => unreachable!(),
+                }
+                fx.clear();
+                for _ in 0..rate / 5 {
+                    fx.advance();
+                    assert_eq!(fx.sample(0, 0.), 0.)
+                }
+                fx.target = 0;
+                for _ in 0..rate / 10 {
+                    fx.advance()
+                }
+                assert_eq!(fx.sample(1, 0.15), 0.15);
+            }
+        }
+    }
     #[test]
     fn original_demos_have_finite_signal_and_seekable_lengths() {
         for id in 0..6 {
@@ -1291,13 +1538,15 @@ mod tests {
             envelope.clone(),
         );
         let fade_in: Vec<_> = processor.by_ref().take(256).collect();
-        for frame in fade_in.chunks_exact(2) {
+        for frame in fade_in.as_chunks::<2>().0.iter() {
             assert_eq!(frame[0], frame[1]);
         }
         assert!(fade_in[0] > 0.0 && fade_in[0] < 0.01);
         assert!((fade_in[198] - 0.5).abs() < 0.00001);
         assert!(fade_in
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|f| f[0])
             .collect::<Vec<_>>()
             .windows(2)
@@ -1306,13 +1555,15 @@ mod tests {
         // Control revisions are checked every 128 frames. We are on that boundary.
         envelope.set(0.0, 0.1);
         let fade_out: Vec<_> = processor.by_ref().take(200).collect();
-        for frame in fade_out.chunks_exact(2) {
+        for frame in fade_out.as_chunks::<2>().0.iter() {
             assert_eq!(frame[0], frame[1]);
         }
         assert!(fade_out[0] < 0.5 && fade_out[0] > 0.49);
         assert_eq!(fade_out[198], 0.0);
         assert!(fade_out
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|f| f[0])
             .collect::<Vec<_>>()
             .windows(2)

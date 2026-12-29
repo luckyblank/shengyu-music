@@ -42,12 +42,12 @@ fn month_start(day: NaiveDate) -> NaiveDate {
 
 fn day_ids(s: &State, day: NaiveDate) -> Vec<String> {
     let mut seen = HashSet::new();
+    let tracks: HashSet<_> = s.tracks.iter().map(|t| t.id.as_str()).collect();
     s.log
         .iter()
         .filter(|(at, _)| event_date(*at) == Some(day))
-        .filter_map(|(_, id)| {
-            (seen.insert(id.clone()) && s.tracks.iter().any(|t| t.id == *id)).then(|| id.clone())
-        })
+        .filter(|(_, id)| seen.insert(id.as_str()) && tracks.contains(id.as_str()))
+        .map(|(_, id)| id.clone())
         .collect()
 }
 
@@ -65,13 +65,191 @@ fn ranked<'a>(s: &'a State, events: &[(i64, &'a str)]) -> Vec<(&'a Track, usize)
     result
 }
 
+pub enum ReportAction {
+    Play(Vec<String>),
+    Artist(String),
+}
+
+#[derive(Default)]
+struct Breakdown {
+    hours: [usize; 24],
+    artists: HashMap<String, usize>,
+    genres: HashMap<String, usize>,
+    unclocked: usize,
+}
+impl Breakdown {
+    fn collect(s: &State, start: NaiveDate, end: NaiveDate) -> Self {
+        let all = start == NaiveDate::MIN;
+        let imported = &s.imported_stats;
+        let use_hours = all && imported.hours.iter().any(|n| *n > 0);
+        let use_artists = all && !imported.artists.is_empty();
+        let use_genres = all && !imported.genres.is_empty();
+        let mut result = Self::default();
+        if use_hours {
+            result.hours = imported.hours.map(|n| n as usize)
+        }
+        if use_artists {
+            result.artists = imported
+                .artists
+                .iter()
+                .map(|(name, count)| (name.clone(), *count as usize))
+                .collect()
+        }
+        if use_genres {
+            result.genres = imported
+                .genres
+                .iter()
+                .map(|(name, count)| (name.clone(), *count as usize))
+                .collect()
+        }
+        let lookup = s
+            .tracks
+            .iter()
+            .map(|t| (&t.id, t))
+            .collect::<HashMap<_, _>>();
+        for (i, (stamp, id)) in s.log.iter().enumerate() {
+            let Some(date) = DateTime::from_timestamp(*stamp, 0).map(|d| d.with_timezone(&Local))
+            else {
+                continue;
+            };
+            if date.date_naive() < start || date.date_naive() > end {
+                continue;
+            }
+            let legacy = i < imported.records;
+            if !(use_hours && legacy) {
+                if imported.unknown_time(i) {
+                    result.unclocked += 1
+                } else {
+                    result.hours[date.hour() as usize] += 1
+                }
+            }
+            if let Some(t) = lookup.get(id) {
+                if !(use_artists && legacy) {
+                    let name = if t.artist.is_empty() {
+                        "未知音乐人"
+                    } else {
+                        &t.artist
+                    };
+                    *result.artists.entry(name.into()).or_default() += 1
+                }
+                if !(use_genres && legacy) && !t.genre.is_empty() {
+                    *result.genres.entry(t.genre.clone()).or_default() += 1
+                }
+            }
+        }
+        result
+    }
+}
+
+fn rankings(
+    ui: &Ui,
+    art: &Art,
+    p: Palette,
+    top: &[(&Track, usize)],
+    artists: &[(String, usize)],
+    genres: &HashMap<String, usize>,
+) -> Option<ReportAction> {
+    let mut out = None;
+    for (j, title) in ["常听歌曲", "常听音乐人"].iter().enumerate() {
+        let x = 258. + j as f32 * 582.;
+        panel(ui, area(x, 293., 560., 411.), p);
+        bold(ui, x + 23., 324., title, 19., p.ink);
+        label(ui, x + 452., 324., "播放次数", 13., p.faint);
+        let count = if j == 0 { top.len() } else { artists.len() };
+        if count == 0 {
+            art::middle(
+                ui,
+                area(x + 15., 425., 525., 73.),
+                "这个时段还没有收听记录",
+                16.,
+                p.faint,
+            )
+        }
+        for i in 0..count.min(5) {
+            let y = 380. + i as f32 * 68.;
+            let row = area(x + 12., y - 29., 536., 59.);
+            let b = art::hit(ui, row);
+            if b.hovered() {
+                rect(ui, row, 9, p.raised)
+            }
+            bold(
+                ui,
+                x + 25.,
+                y,
+                format!("0{}", i + 1),
+                16.,
+                if i < 3 { ACC } else { p.faint },
+            );
+            let total = if j == 0 {
+                let (track, n) = top[i];
+                art::photo(ui, art.texture(track), area(x + 66., y - 23., 46., 46.), 6);
+                bold(
+                    ui,
+                    x + 131.,
+                    y - 11.,
+                    art::shorten(&track.title, 18),
+                    16.,
+                    p.ink,
+                );
+                label(
+                    ui,
+                    x + 131.,
+                    y + 14.,
+                    art::shorten(&track.artist, 22),
+                    13.,
+                    p.faint,
+                );
+                if b.clicked() {
+                    out = Some(ReportAction::Play(vec![track.id.clone()]))
+                }
+                n
+            } else {
+                let (name, n) = &artists[i];
+                if let Some((t, _)) = top.iter().find(|(t, _)| t.artist == *name) {
+                    art::photo(ui, art.texture(t), area(x + 66., y - 23., 46., 46.), 23);
+                } else {
+                    art.tile(ui, i, area(x + 66., y - 23., 46., 46.))
+                }
+                bold(ui, x + 131., y, art::shorten(name, 17), 16., p.ink);
+                if b.clicked() {
+                    out = Some(ReportAction::Artist(name.clone()))
+                }
+                *n
+            };
+            label(ui, x + 473., y, total.to_string(), 15., p.grey);
+        }
+    }
+    panel(ui, area(258., 722., 1142., 110.), p);
+    bold(ui, 280., 750., "常听风格", 17., p.ink);
+    let mut genres = genres.iter().collect::<Vec<_>>();
+    genres.sort_by_key(|(genre, count)| (std::cmp::Reverse(**count), *genre));
+    if genres.is_empty() {
+        label(
+            ui,
+            282.,
+            793.,
+            "暂无风格标签，导入带有流派信息的音频后会在这里统计。",
+            14.,
+            p.faint,
+        )
+    }
+    for (i, (name, n)) in genres.iter().take(5).enumerate() {
+        let x = 280. + i as f32 * 218.;
+        rect(ui, area(x, 774., 199., 37.), 9, p.raised);
+        label(ui, x + 13., 793., art::shorten(name, 9), 14., p.ink);
+        label(ui, x + 152., 793., format!("{n} 次"), 13., ACC);
+    }
+    out
+}
+
 pub fn report(
     ui: &mut Ui,
     art: &Art,
     p: Palette,
     s: &State,
     range: &mut usize,
-) -> Option<Vec<String>> {
+    tab: &mut usize,
+) -> Option<ReportAction> {
     *range = (*range).min(2);
     let today = Local::now().date_naive();
     let start = match *range {
@@ -87,6 +265,18 @@ pub fn report(
         .collect();
     let mut result = None;
     bold(ui, 258.0, 111.0, "听歌报告", 30.0, p.ink);
+    for (i, name) in ["概览", "排行榜"].iter().enumerate() {
+        let active = *tab == i;
+        if art::pill(
+            ui,
+            area(442. + i as f32 * 111., 93., 102., 36.),
+            name,
+            if active { p.raised } else { p.bg },
+            if active { ACC } else { p.grey },
+        ) {
+            *tab = i
+        }
+    }
     rect(ui, area(1061.0, 91.0, 339.0, 40.0), 9, p.raised);
     for (index, title) in ["最近 7 天", "最近 30 天", "全部时间"].iter().enumerate() {
         let r = area(1065.0 + index as f32 * 111.0, 95.0, 107.0, 32.0);
@@ -170,6 +360,23 @@ pub fn report(
         })
         .unwrap_or_else(|| "播放一首喜欢的歌，开始记录你的音乐生活".into());
     label(ui, 286.0, 241.0, summary, 13.0, p.faint);
+    let seconds = top
+        .iter()
+        .map(|(t, n)| t.duration as f64 * (*n as f64))
+        .sum::<f64>()
+        .max(0.) as u64;
+    label(
+        ui,
+        802.,
+        243.,
+        format!(
+            "按完整曲长估算  {} 小时 {} 分钟",
+            seconds / 3600,
+            (seconds % 3600) / 60
+        ),
+        13.,
+        p.faint,
+    );
     let earliest = events
         .iter()
         .filter_map(|(at, _)| event_date(*at))
@@ -191,6 +398,13 @@ pub fn report(
             rgb(0xd0b5a8)
         },
     );
+    let breakdown = Breakdown::collect(s, start, today);
+    let hours = breakdown.hours;
+    let mut artists: Vec<_> = breakdown.artists.into_iter().collect();
+    artists.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    if *tab == 1 {
+        return rankings(ui, art, p, &top, &artists, &breakdown.genres);
+    }
     let unique_ids: HashSet<_> = events.iter().map(|(_, id)| *id).collect();
     let artist_count: HashSet<_> = top
         .iter()
@@ -262,23 +476,6 @@ pub fn report(
     bold(ui, 282.0, 438.0, "常听音乐人", 17.0, p.ink);
     label(ui, 621.0, 438.0, "按播放次数", 12.0, p.faint);
     bold(ui, 768.0, 438.0, "音乐陪伴的时段", 17.0, p.ink);
-    let mut artists = HashMap::<String, usize>::new();
-    let mut hours = [0usize; 24];
-    for (at, id) in &events {
-        if let Some(date) = DateTime::from_timestamp(*at, 0) {
-            hours[date.with_timezone(&Local).hour() as usize] += 1;
-        }
-        if let Some(track) = s.tracks.iter().find(|t| t.id == *id) {
-            let artist = if track.artist.trim().is_empty() {
-                "未知音乐人".to_owned()
-            } else {
-                track.artist.clone()
-            };
-            *artists.entry(artist).or_default() += 1;
-        }
-    }
-    let mut artists: Vec<_> = artists.into_iter().collect();
-    artists.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let colors = [
         ACC,
         rgb(0xd89a7a),
@@ -409,6 +606,10 @@ pub fn report(
         643.0,
         if events.is_empty() {
             "播放记录将按本地时间显示"
+        } else if breakdown.unclocked > 0 {
+            "旧版仅有日期的记录不参与时段分布"
+        } else if *range == 2 && s.imported_stats.records > 0 {
+            "包含旧版累计时段统计"
         } else {
             "仅统计已记录的播放，不包含私密收听"
         },
@@ -425,7 +626,9 @@ pub fn report(
             p.grey,
         )
     {
-        result = Some(top.iter().map(|(t, _)| t.id.clone()).collect());
+        result = Some(ReportAction::Play(
+            top.iter().map(|(t, _)| t.id.clone()).collect(),
+        ));
     }
     if top.is_empty() {
         empty(
@@ -469,7 +672,7 @@ pub fn report(
             label(ui, x + 130.0, 795.0, format!("播放 {count} 次"), 12.0, ACC);
             art.icon(ui, "play", x + 345.0, 771.0, 19.0, p.grey);
             if art::hit(ui, r).clicked() {
-                result = Some(vec![track.id.clone()]);
+                result = Some(ReportAction::Play(vec![track.id.clone()]));
             }
         }
     }
@@ -512,7 +715,7 @@ pub fn time_machine(
         p.faint,
     );
     let shades = if s.light {
-        [rgb(0xeeeDE8), rgb(0xf7d4c6), rgb(0xeaa084), ACC]
+        [rgb(0xeeede8), rgb(0xf7d4c6), rgb(0xeaa084), ACC]
     } else {
         [rgb(0x272c33), rgb(0x684337), rgb(0xb9684b), ACC]
     };
@@ -557,13 +760,12 @@ pub fn time_machine(
                     StrokeKind::Inside,
                 );
             }
-            if date <= today {
-                if art::hit(ui, r)
+            if date <= today
+                && art::hit(ui, r)
                     .on_hover_text(format!("{} · {} 次播放", date.format("%Y-%m-%d"), n))
                     .clicked()
-                {
-                    *day = date;
-                }
+            {
+                *day = date;
             }
         }
     }
@@ -598,10 +800,10 @@ pub fn time_machine(
         17.0,
         p.ink,
     );
-    if art.ib(ui, "chevron-left", 551.0, 405.0, 16.0, p.faint, "上个月") {
+    if art.ib(ui, "chevron-left", (551.0, 405.0), 16.0, p.faint, "上个月") {
         *day = month_start(first - Duration::days(1));
     }
-    if art.ib(ui, "chevron-right", 583.0, 405.0, 16.0, p.faint, "下个月") {
+    if art.ib(ui, "chevron-right", (583.0, 405.0), 16.0, p.faint, "下个月") {
         let next = month_start(first + Duration::days(32));
         if next <= today {
             *day = next;
@@ -809,8 +1011,7 @@ pub fn time_machine(
             if art.ib(
                 ui,
                 "chevron-left",
-                1324.0,
-                801.0,
+                (1324.0, 801.0),
                 17.0,
                 if offset > 0 {
                     p.grey
@@ -824,8 +1025,7 @@ pub fn time_machine(
             if art.ib(
                 ui,
                 "chevron-right",
-                1360.0,
-                801.0,
+                (1360.0, 801.0),
                 17.0,
                 if offset + 6 < tracks.len() {
                     p.grey
@@ -847,29 +1047,57 @@ pub fn time_machine(
 mod tests {
     use super::*;
     #[test]
+    fn date_only_import_does_not_fabricate_a_midday_peak() {
+        let day = Local::now().date_naive();
+        let at = day
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_local_timezone(Local)
+            .earliest()
+            .unwrap()
+            .timestamp();
+        let mut s = State::default();
+        s.imported_stats.dates_only = true;
+        s.imported_stats.records = 1;
+        s.imported_stats.hours[4] = 3;
+        s.log.push((at, "1".into()));
+        let week = Breakdown::collect(&s, day, day);
+        assert_eq!(week.hours, [0; 24]);
+        assert_eq!(week.unclocked, 1);
+        let all = Breakdown::collect(&s, NaiveDate::MIN, day);
+        assert_eq!(all.hours[4], 3);
+        assert_eq!(all.hours[12], 0);
+        s.log.push((at, "2".into()));
+        let all = Breakdown::collect(&s, NaiveDate::MIN, day);
+        assert_eq!(all.hours[12], 1);
+        assert_eq!(all.hours.iter().sum::<usize>(), 4)
+    }
+    #[test]
     fn daily_queue_keeps_order_and_removes_repeats_and_missing_tracks() {
         let day = NaiveDate::from_ymd_opt(2026, 6, 21).unwrap();
         let at = chrono::TimeZone::from_local_datetime(&Local, &day.and_hms_opt(12, 0, 0).unwrap())
             .earliest()
             .unwrap()
             .timestamp();
-        let mut s = State::default();
-        s.tracks = vec![
-            Track {
-                id: "a".into(),
-                ..Track::default()
-            },
-            Track {
-                id: "b".into(),
-                ..Track::default()
-            },
-        ];
-        s.log = vec![
-            (at, "b".into()),
-            (at, "a".into()),
-            (at, "b".into()),
-            (at, "missing".into()),
-        ];
+        let s = State {
+            tracks: vec![
+                Track {
+                    id: "a".into(),
+                    ..Track::default()
+                },
+                Track {
+                    id: "b".into(),
+                    ..Track::default()
+                },
+            ],
+            log: vec![
+                (at, "b".into()),
+                (at, "a".into()),
+                (at, "b".into()),
+                (at, "missing".into()),
+            ],
+            ..Default::default()
+        };
         assert_eq!(day_ids(&s, day), vec!["b", "a"]);
         assert!(day_ids(&s, day - Duration::days(1)).is_empty());
         assert_eq!(event_date(i64::MAX), None);

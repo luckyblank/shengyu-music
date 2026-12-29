@@ -1,12 +1,10 @@
 use crate::{
-    art::Art,
     audio::Audio,
-    broadcast,
+    discovery,
     library::{self, State, Track},
-    online,
+    lyrics, online, playback,
 };
 use chrono::{Local, NaiveDate};
-use rand::{seq::SliceRandom, SeedableRng};
 use std::{
     path::PathBuf,
     sync::mpsc::{channel, Receiver},
@@ -27,6 +25,7 @@ pub enum Page {
     Settings,
     Now,
     Artist,
+    Album,
     Search,
     Mv,
 }
@@ -37,6 +36,7 @@ pub enum Panel {
     Queue,
     Eq,
     Lyrics,
+    Poster,
     New,
     Menu,
     Rename,
@@ -44,9 +44,14 @@ pub enum Panel {
     Metadata,
     Clear,
 }
-type CatalogRequest = (Option<usize>, String, Receiver<Result<Vec<Track>, String>>);
+type CatalogRequest = (
+    Option<usize>,
+    String,
+    Receiver<Result<online::Catalog, String>>,
+);
 pub struct Music {
-    index: std::collections::HashMap<String, usize>,
+    pub(crate) index: std::collections::HashMap<String, usize>,
+    pub checks: Option<crate::availability::CheckJob>,
     pub feature: usize,
     pub s: State,
     pub audio: Audio,
@@ -69,18 +74,22 @@ pub struct Music {
     pub offset: usize,
     pub scene: usize,
     pub seed: u64,
-    pub lyrics: Vec<(f32, String)>,
+    pub lyrics: lyrics::Sheet,
+    pub lrc: lyrics::Service,
+    pub poster: crate::poster::Poster,
+    pub playback: playback::Playback,
+    pub discovery: discovery::Discovery,
+    pub profile: Option<PathBuf>,
     pub floating: bool,
     pub sleep: Option<Instant>,
     pub toast: Option<(Instant, String)>,
-    pub muted: bool,
     pub scan: Option<Receiver<Vec<Track>>>,
     pub request: Option<CatalogRequest>,
     pub loaded: bool,
     pub save_error: Option<String>,
     last_save: Instant,
     dirty: bool,
-    shuffle: Vec<String>,
+    pub(crate) shuffle: Vec<String>,
 }
 impl Music {
     pub fn new() -> Self {
@@ -88,15 +97,31 @@ impl Music {
             Ok(s) => (s, None),
             Err(e) => (State::default(), Some(e)),
         };
-        Self::from_state(s, err)
+        let mut app = Self::from_state(s, err);
+        app.profile = library::profile().ok().map(|(dir, _)| dir);
+        app.read_lyrics();
+        app.verify_files();
+        app
     }
     pub fn from_state(mut s: State, err: Option<String>) -> Self {
         for t in online::demos().into_iter().chain(online::featured()) {
-            if !s.tracks.iter().any(|old| old.id == t.id) {
+            if let Some(old) = s.tracks.iter_mut().find(|old| old.id == t.id) {
+                if t.demo.is_some()
+                    && old.demo == t.demo
+                    && old.path.is_none()
+                    && (old.duration <= 0. || old.artist.trim().is_empty())
+                {
+                    old.title = t.title;
+                    old.artist = t.artist;
+                    old.album = t.album;
+                    old.duration = t.duration;
+                    old.art = t.art
+                }
+            } else {
                 s.tracks.push(t)
             }
         }
-        for (n, &(code, name, kind)) in broadcast::STATIONS.iter().enumerate() {
+        for (n, &(code, name, kind)) in crate::broadcast::STATIONS.iter().enumerate() {
             let id = format!("cnr-{code}");
             if !s.tracks.iter().any(|t| t.id == id) {
                 s.tracks.push(Track {
@@ -110,10 +135,12 @@ impl Music {
             }
         }
         let mut audio = Audio::new();
-        audio.set_volume(s.volume);
-        audio.set_eq(s.eq);
+        audio.set_volume(if s.muted { 0. } else { s.volume });
+        audio.set_eq(if s.eq_enabled { s.eq } else { [0.; 5] });
+        audio.set_effect(s.effect);
         let mut this = Self {
             index: Default::default(),
+            checks: None,
             feature: 0,
             s,
             audio,
@@ -136,11 +163,15 @@ impl Music {
             offset: 0,
             scene: 0,
             seed: 0,
-            lyrics: vec![],
+            lyrics: Default::default(),
+            poster: Default::default(),
+            lrc: Default::default(),
+            playback: Default::default(),
+            discovery: Default::default(),
+            profile: None,
             floating: false,
             sleep: None,
             toast: None,
-            muted: false,
             scan: None,
             request: None,
             loaded: false,
@@ -150,7 +181,8 @@ impl Music {
             shuffle: vec![],
         };
         this.reindex();
-        if this.s.queue.is_empty() {
+        this.restore_board();
+        if this.s.queue.is_empty() && !this.s.queue_initialized {
             this.s.queue = this.playables()
         }
         if this
@@ -169,17 +201,20 @@ impl Music {
                 .or(Some("1".into()));
             this.s.position = 0.;
         }
+        this.s.queue_initialized = true;
         this.read_lyrics();
         this
     }
     pub fn reindex(&mut self) {
+        self.discovery.daily_cache = None;
         self.index = self
             .s
             .tracks
             .iter()
             .enumerate()
             .map(|(i, t)| (t.id.clone(), i))
-            .collect()
+            .collect();
+        self.playback.rebuild(&self.s.tracks);
     }
     pub fn track(&self, id: &str) -> Option<&Track> {
         self.index.get(id).and_then(|&i| self.s.tracks.get(i))
@@ -195,40 +230,9 @@ impl Music {
         self.s
             .tracks
             .iter()
-            .filter(|t| t.path.is_some() || t.demo.is_some())
+            .filter(|t| !t.missing && (t.path.is_some() || t.demo.is_some()))
             .map(|t| t.id.clone())
             .collect()
-    }
-    pub fn daily(&self) -> Vec<String> {
-        let mut list = self.playables();
-        let mut rng = rand::rngs::StdRng::seed_from_u64(
-            Local::now()
-                .date_naive()
-                .signed_duration_since(NaiveDate::MIN)
-                .num_days() as u64
-                + self.scene as u64 * 100
-                + self.seed,
-        );
-        list.shuffle(&mut rng);
-        let liked: std::collections::HashSet<_> = self.s.liked.iter().collect();
-        let artists: std::collections::HashSet<_> = self
-            .s
-            .liked
-            .iter()
-            .filter_map(|id| self.track(id))
-            .map(|t| &t.artist)
-            .collect();
-        list.sort_by_key(|id| {
-            if liked.contains(id) {
-                0
-            } else if self.track(id).is_some_and(|t| artists.contains(&t.artist)) {
-                1
-            } else {
-                2
-            }
-        });
-        list.truncate(20);
-        list
     }
     pub fn changed(&mut self) {
         self.dirty = true
@@ -237,6 +241,19 @@ impl Music {
         self.toast = Some((Instant::now(), s.into()))
     }
     pub fn go(&mut self, p: Page) {
+        if self.page != p {
+            self.discovery.cards = 0;
+            if p == Page::Home {
+                self.scene = 5;
+                self.discovery.hero_page = 0
+            }
+            if self.page == Page::Daily {
+                self.discovery.basis = false;
+                self.discovery.more_moods = false
+            }
+        }
+        self.discovery.sort = 0;
+        self.discovery.descending = false;
         if self.page != p {
             self.history.push(self.page);
             self.future.clear();
@@ -267,33 +284,40 @@ impl Music {
         self.filter = 0;
     }
     pub fn show(&mut self, p: Panel) {
+        if p == Panel::Lyrics && self.panel != p {
+            self.open_lyrics(None);
+            return;
+        }
         self.panel = if self.panel == p { Panel::None } else { p }
     }
     pub fn open_search(&mut self) {
         self.panel = Panel::Search;
+        self.discovery.overlay_tab = 0;
+        self.discovery.source = 0;
+        self.discovery.liked_only = false;
         self.search_focus = true;
+    }
+    pub fn clear_network_search(&mut self) {
+        self.web.clear();
+        if matches!(self.request, Some((None, _, _))) {
+            self.request = None;
+        }
+        self.playback.catalog_error = None;
     }
     pub fn search(&mut self) {
         self.query = self.query.trim().to_string();
-        self.web.clear();
+        self.clear_network_search();
+        self.discovery.reset_query();
+        self.discovery.source = 0;
+        if self.page != Page::Search {
+            self.discovery.tab = 0;
+        }
+        self.discovery.liked_only = false;
         if !self.query.is_empty() && !self.s.private {
             front(&mut self.s.searches, &self.query, 16);
             self.changed()
         }
         self.go(Page::Search)
-    }
-    pub fn request(&mut self, chart: Option<usize>) {
-        if self.request.is_some() {
-            self.notify("正在获取目录");
-            return;
-        }
-        let query = self.query.clone();
-        let q = query.clone();
-        let (tx, rx) = channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(online::metadata(chart, &q));
-        });
-        self.request = Some((chart, query, rx));
     }
     pub fn import(&mut self, paths: Vec<PathBuf>) {
         if self.scan.is_some() {
@@ -322,7 +346,8 @@ impl Music {
             dlg.add_filter(
                 "音乐文件",
                 &[
-                    "flac", "mp3", "ogg", "wav", "opus", "m4a", "aac", "aiff", "mp4",
+                    "flac", "mp3", "ogg", "wav", "wave", "oga", "opus", "m4a", "aac", "aiff",
+                    "aif", "mp4", "wma", "webm", "ape", "wv",
                 ],
             )
             .pick_files()
@@ -331,39 +356,8 @@ impl Music {
             self.import(files)
         }
     }
-    pub fn read_lyrics(&mut self) {
-        self.lyrics = self
-            .current()
-            .lyrics
-            .as_ref()
-            .map(|p| library::read_lrc(p))
-            .unwrap_or_default();
-        // Preserve manually attached LRC files, including migrated lyrics.
-        if self.lyrics.is_empty() {
-            if let Some(id) = self.current().demo {
-                self.lyrics = online::demo_lyrics(id);
-            }
-        }
-    }
-    pub fn attach(&mut self, p: PathBuf) {
-        let lines = library::read_lrc(&p);
-        if lines.is_empty() {
-            self.notify("歌词为空或不是有效的 LRC 文件");
-            return;
-        }
-        if let Some(t) = self
-            .s
-            .tracks
-            .iter_mut()
-            .find(|t| Some(&t.id) == self.s.current.as_ref())
-        {
-            t.lyrics = Some(p);
-        }
-        self.lyrics = lines;
-        self.changed();
-        self.panel = Panel::Lyrics;
-    }
     pub fn like(&mut self, id: &str) {
+        self.discovery.daily_cache = None;
         if self.s.liked.iter().any(|s| s == id) {
             self.s.liked.retain(|s| s != id)
         } else {
@@ -373,176 +367,25 @@ impl Music {
     }
     pub fn volume(&mut self, v: f32) {
         self.s.volume = v.clamp(0., 1.);
-        self.muted = false;
+        self.s.muted = false;
         self.audio.set_volume(self.s.volume);
         self.changed()
     }
     pub fn mute(&mut self) {
-        self.muted = !self.muted;
+        self.s.muted = !self.s.muted;
+        self.changed();
         self.audio
-            .set_volume(if self.muted { 0. } else { self.s.volume })
-    }
-    pub fn position(&self) -> f32 {
-        if self.loaded {
-            self.audio.position()
-        } else {
-            self.s.position
-        }
-    }
-    pub fn seek(&mut self, to: f32) {
-        if self.loaded {
-            if let Err(e) = self.audio.seek(to) {
-                self.notify(e);
-                return;
-            }
-        }
-        self.s.position = to.max(0.);
-        self.changed()
+            .set_volume(if self.s.muted { 0. } else { self.s.volume })
     }
     pub fn resolve(&self, id: &str) -> Option<String> {
         let t = self.track(id)?;
+        if t.missing {
+            return None;
+        }
         if t.demo.is_some() || t.path.is_some() || id.starts_with("cnr-") {
             return Some(id.to_string());
         }
-        self.s
-            .tracks
-            .iter()
-            .find(|other| other.path.is_some() && same_recording(t, other))
-            .map(|other| other.id.clone())
-    }
-    pub fn toggle(&mut self) {
-        if !self.loaded {
-            let id = self.current().id.clone();
-            let position = self.s.position;
-            if self.play(&id, 0.) && position > 0. && position < self.current().duration {
-                self.seek(position)
-            }
-        } else if self.audio.playing() {
-            self.audio.pause()
-        } else {
-            self.audio.resume()
-        }
-    }
-    pub fn list(&mut self, list: Vec<String>, at: usize) {
-        let Some(id) = list.get(at) else {
-            self.notify("暂无歌曲，请导入本地音乐");
-            return;
-        };
-        let mut seen = std::collections::HashSet::new();
-        let ids = list
-            .iter()
-            .filter_map(|s| self.resolve(s))
-            .filter(|id| seen.insert(id.clone()))
-            .collect::<Vec<_>>();
-        if self.play(id, 0.) {
-            self.s.queue = ids;
-            self.shuffle.clear()
-        }
-    }
-    pub fn play(&mut self, id: &str, fade: f32) -> bool {
-        let Some(key) = self.resolve(id) else {
-            if self.track(id).is_some() {
-                self.target = id.into();
-                self.panel = Panel::Metadata
-            } else {
-                self.notify("记录中的歌曲不可用")
-            }
-            return false;
-        };
-        let t = self.track(&key).unwrap().clone();
-        let live = key.starts_with("cnr-");
-        let result = if let Some(path) = &t.path {
-            self.audio.play(path, fade)
-        } else if let Some(i) = t.demo {
-            self.audio.demo(i, t.duration, fade)
-        } else if let Some(code) = key.strip_prefix("cnr-") {
-            broadcast::open(code).and_then(|src| self.audio.stream(src))
-        } else {
-            Err("找不到可播放文件".into())
-        };
-        if let Err(err) = result {
-            self.notify(err);
-            return false;
-        }
-        self.s.current = Some(key.clone());
-        self.s.position = 0.;
-        self.loaded = true;
-        if !self.s.queue.contains(&key) {
-            self.s.queue.push(key.clone())
-        }
-        if !self.s.private {
-            front(&mut self.s.recent, &key, 300);
-            if !live {
-                self.s.log.push((Local::now().timestamp(), key.clone()));
-                let extra = self.s.log.len().saturating_sub(80000);
-                self.s.log.drain(0..extra);
-            }
-        }
-        let duration = self.audio.duration();
-        if duration > 0. {
-            if let Some(t) = self.s.tracks.iter_mut().find(|t| t.id == key) {
-                t.duration = duration
-            }
-        }
-        self.read_lyrics();
-        self.changed();
-        true
-    }
-    pub fn advance(&mut self, delta: i32, auto: bool) {
-        let index = self
-            .s
-            .queue
-            .iter()
-            .position(|id| Some(id) == self.s.current.as_ref())
-            .unwrap_or(0);
-        let n = self.s.queue.len();
-        if n == 0 {
-            if auto {
-                self.stop()
-            }
-            return;
-        }
-        let id = if !self.s.queue.contains(&self.current().id) {
-            self.s.queue[if delta < 0 { n - 1 } else { 0 }].clone()
-        } else if self.s.mode == 3 && n > 1 {
-            if self.shuffle.is_empty() {
-                self.shuffle = self
-                    .s
-                    .queue
-                    .iter()
-                    .filter(|id| Some(*id) != self.s.current.as_ref())
-                    .cloned()
-                    .collect();
-                self.shuffle.shuffle(&mut rand::thread_rng());
-            }
-            self.shuffle
-                .pop()
-                .unwrap_or_else(|| self.current().id.clone())
-        } else {
-            let Some(next) = next_index(index, n, self.s.mode, delta, auto) else {
-                self.stop();
-                return;
-            };
-            self.s.queue[next].clone()
-        };
-        let overlap = if auto && !self.audio.finished() {
-            self.s.fade
-        } else {
-            0.
-        };
-        if !self.play(&id, overlap) && auto {
-            self.stop()
-        }
-    }
-    pub fn reset_queue(&mut self) {
-        self.shuffle.clear();
-        self.changed()
-    }
-    pub fn stop(&mut self) {
-        self.audio.stop();
-        self.loaded = false;
-        self.s.position = 0.;
-        self.changed()
+        self.playback.local.get(&t.id).cloned()
     }
     pub fn persist(&mut self) {
         if self.save_error.is_some() {
@@ -556,34 +399,12 @@ impl Music {
         }
         self.last_save = Instant::now()
     }
-    pub fn tick(&mut self, ctx: &eframe::egui::Context, art: &mut Art) {
-        self.audio.tick();
-        if self.sleep.is_some_and(|t| Instant::now() >= t) {
-            self.sleep = None;
-            self.audio.pause();
-            self.notify("已到睡眠定时，播放暂停")
-        }
-        if self.loaded {
-            let d = self.current().duration;
-            let overlap = self.s.fade.min(d / 2.);
-            let last = self.s.queue.last() == self.s.current.as_ref() && self.s.mode == 0;
-            if self.audio.finished() {
-                if self.current().id.starts_with("cnr-") {
-                    self.notify("直播已中断，请重试");
-                    self.stop()
-                } else {
-                    self.advance(1, true)
-                }
-            } else if !last
-                && self.audio.playing()
-                && !self.current().id.starts_with("cnr-")
-                && d > 0.
-                && overlap > 0.
-                && d - self.audio.position() <= overlap
-            {
-                self.advance(1, true)
-            }
-        }
+    pub fn tick(&mut self) {
+        self.tick_playback();
+        self.poll_lyrics();
+        self.poll_catalog();
+        self.poll_discovery();
+        self.poll_files();
         if let Some(rx) = self.scan.take() {
             match rx.try_recv() {
                 Ok(ts) => {
@@ -592,42 +413,17 @@ impl Music {
                         .filter(|t| !self.index.contains_key(&t.id))
                         .collect::<Vec<_>>();
                     let added = imported.len();
-                    art.hydrate(ctx, &imported);
                     imported.append(&mut self.s.tracks);
                     self.s.tracks = imported;
                     self.reindex();
+                    self.discovery.invalidate();
+                    self.verify_files();
                     self.notify(format!("已添加 {added} 首，重复或不支持的文件已跳过"));
                     self.changed();
                     self.go(Page::Library)
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => self.scan = Some(rx),
                 Err(_) => self.notify("曲库扫描未能完成"),
-            }
-        }
-        if let Some((c, q, rx)) = self.request.take() {
-            match rx.try_recv() {
-                Ok(Ok(ts)) => {
-                    let mut ids = vec![];
-                    for t in ts {
-                        ids.push(t.id.clone());
-                        if !self.index.contains_key(&t.id) {
-                            self.index.insert(t.id.clone(), self.s.tracks.len());
-                            self.s.tracks.push(t)
-                        }
-                    }
-                    if let Some(i) = c {
-                        if self.chart == i {
-                            self.board = ids
-                        }
-                    } else if self.query == q {
-                        self.web = ids
-                    }
-                    self.offset = 0;
-                    self.changed();
-                }
-                Ok(Err(e)) => self.notify(e),
-                Err(std::sync::mpsc::TryRecvError::Empty) => self.request = Some((c, q, rx)),
-                Err(_) => self.notify("在线目录不可用"),
             }
         }
         if (self.dirty && self.last_save.elapsed() > Duration::from_secs(2))
@@ -637,7 +433,7 @@ impl Music {
         }
     }
 }
-fn same_recording(a: &Track, b: &Track) -> bool {
+pub(crate) fn same_recording(a: &Track, b: &Track) -> bool {
     let norm = |s: &str| s.trim().to_lowercase().replace(' ', "");
     let t = norm(&a.title);
     let u = norm(&b.title);
@@ -653,7 +449,7 @@ pub fn front(list: &mut Vec<String>, id: &str, limit: usize) {
     list.insert(0, id.into());
     list.truncate(limit);
 }
-fn next_index(i: usize, n: usize, mode: usize, step: i32, auto: bool) -> Option<usize> {
+pub(crate) fn next_index(i: usize, n: usize, mode: usize, step: i32, auto: bool) -> Option<usize> {
     if n == 0 || auto && mode == 0 && i + 1 >= n {
         return None;
     }

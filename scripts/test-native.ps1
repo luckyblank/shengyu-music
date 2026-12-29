@@ -1,0 +1,185 @@
+# Run after start.bat -BuildOnly. Only synthetic silence is used.
+[CmdletBinding()]
+param(
+    [string]$Executable,
+    [switch]$AllScreens,
+    [switch]$SingleInstance,
+    [string]$OutputDirectory = [IO.Path]::GetTempPath()
+)
+
+$ErrorActionPreference = 'Stop'
+if (!$Executable) {
+    $Executable = Join-Path (Split-Path -Parent $PSScriptRoot) 'dist\shengyu.exe'
+}
+$app = (Resolve-Path -LiteralPath $Executable).Path
+$previousHome = $env:SHENGYU_RUST_HOME
+$previousScreen = $env:SHENGYU_SCREEN
+$previousCapture = $env:SHENGYU_CAPTURE
+$run = Join-Path $OutputDirectory ('shengyu-smoke-' + [Guid]::NewGuid().ToString('N'))
+$run = [IO.Directory]::CreateDirectory($run).FullName
+$profileRoot = Join-Path $run 'profile'
+$fixtureName = -join ([char[]]@(0x9759,0x97f3,0x6d4b,0x8bd5))
+$fixture = Join-Path $run ($fixtureName + '.wav')
+$sidecar = Join-Path $run ($fixtureName + '.LRC')
+
+function New-SilentFixture {
+    # Two seconds of mono 8 kHz signed 16-bit PCM.
+    $writer = [IO.BinaryWriter]::new([IO.File]::Create($fixture))
+    try {
+        $writer.Write([Text.Encoding]::ASCII.GetBytes('RIFF'))
+        $writer.Write([int]32036)
+        $writer.Write([Text.Encoding]::ASCII.GetBytes('WAVEfmt '))
+        $writer.Write([int]16)
+        $writer.Write([int16]1)
+        $writer.Write([int16]1)
+        $writer.Write([int]8000)
+        $writer.Write([int]16000)
+        $writer.Write([int16]2)
+        $writer.Write([int16]16)
+        $writer.Write([Text.Encoding]::ASCII.GetBytes('data'))
+        $writer.Write([int]32000)
+        $writer.Write([byte[]]::new(32000))
+    } finally {
+        $writer.Dispose()
+    }
+    [IO.File]::WriteAllText($sidecar, '[00:00.00]<00:00.00>Test <00:01.00>cue', [Text.Encoding]::UTF8)
+}
+
+function Test-FixtureSaved([string]$Directory) {
+    $stateFile = Join-Path $Directory 'state.json'
+    if (!(Test-Path -LiteralPath $stateFile)) { return $false }
+    $state = Get-Content -LiteralPath $stateFile -Encoding UTF8 -Raw | ConvertFrom-Json
+    $local = @($state.state.tracks | Where-Object { $_.path })
+    return ($state.format -eq 'shengyu-rust' -and $local.Count -eq 1 -and
+        $local[0].title -eq $fixtureName -and $local[0].duration -eq 2 -and
+        [IO.Path]::GetFileName($local[0].lyrics) -eq [IO.Path]::GetFileName($sidecar))
+}
+
+function Close-SmokeProcess($Process) {
+    if ($Process) {
+        if (!$Process.HasExited) {
+            $Process.Kill()
+            [void]$Process.WaitForExit(5000)
+        }
+        $Process.Dispose()
+    }
+}
+
+function Invoke-ShengyuScreen([string]$Screen, [switch]$ImportAudio) {
+    $env:SHENGYU_SCREEN = $Screen
+    $env:SHENGYU_CAPTURE = Join-Path $run ($Screen + '.png')
+    $options = @{
+        FilePath = $app
+        PassThru = $true
+        WindowStyle = 'Hidden'
+        RedirectStandardError = (Join-Path $run ($Screen + '.log'))
+    }
+    if ($ImportAudio) { $options.ArgumentList = '"' + $fixture + '"' }
+    $process = Start-Process @options
+    # Cache the native handle before waiting. Windows PowerShell 5.1 can
+    # otherwise return a null ExitCode for an already terminated process.
+    $null = $process.Handle
+    try {
+        if (!$process.WaitForExit(90000)) { throw "$Screen did not exit within 90 seconds" }
+        if ($process.ExitCode -ne 0 -or !(Test-Path -LiteralPath $env:SHENGYU_CAPTURE)) {
+            throw "$Screen could not capture its window (exit $($process.ExitCode), screenshot $(Test-Path -LiteralPath $env:SHENGYU_CAPTURE))"
+        }
+        $frame = [Drawing.Bitmap]::FromFile($env:SHENGYU_CAPTURE)
+        try {
+            if ($frame.Width -lt 480 -or $frame.Height -lt 134) { throw "$Screen frame too small" }
+            $colors = @{}
+            for ($y = 8; $y -lt $frame.Height; $y += 23) {
+                for ($x = 8; $x -lt $frame.Width; $x += 29) {
+                    $colors[$frame.GetPixel($x,$y).ToArgb()] = $true
+                }
+            }
+            if ($colors.Count -lt 12) { throw "$Screen returned a blank frame" }
+            Write-Host "PASS $Screen $($frame.Width)x$($frame.Height)"
+        } finally {
+            $frame.Dispose()
+        }
+    } finally {
+        Close-SmokeProcess $process
+    }
+}
+
+function Test-ShengyuInstance {
+    $env:SHENGYU_CAPTURE = $null
+    $env:SHENGYU_SCREEN = $null
+    $env:SHENGYU_RUST_HOME = Join-Path $run 'handoff'
+    $windowPath = Join-Path $env:SHENGYU_RUST_HOME 'running-window.json'
+    if (!('ShengyuSmokeWindow' -as [type])) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class ShengyuSmokeWindow {
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hwnd,int cmd);
+    [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hwnd,uint msg,IntPtr w,IntPtr l);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd,out uint owner);
+}
+"@
+    }
+    $primary = Start-Process -FilePath $app -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $run 'primary.log')
+    $null = $primary.Handle
+    $secondary = $null
+    try {
+        for ($n = 0; $n -lt 450 -and !$primary.HasExited -and !(Test-Path -LiteralPath $windowPath); $n++) {
+            Start-Sleep -Milliseconds 100
+        }
+        if (!(Test-Path -LiteralPath $windowPath)) { throw 'Missing primary window announcement' }
+        $details = Get-Content -LiteralPath $windowPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $window = [IntPtr]$details[1]
+        [uint32]$owner = 0
+        [void][ShengyuSmokeWindow]::GetWindowThreadProcessId($window,[ref]$owner)
+        if ($primary.Id -ne $details[0] -or $primary.Id -ne $owner) { throw 'Window owner mismatch' }
+        for ($n = 0; $n -lt 100 -and ![ShengyuSmokeWindow]::IsWindowVisible($window); $n++) {
+            Start-Sleep -Milliseconds 100
+        }
+        [void][ShengyuSmokeWindow]::ShowWindowAsync($window,0)
+        for ($n = 0; $n -lt 50 -and [ShengyuSmokeWindow]::IsWindowVisible($window); $n++) {
+            Start-Sleep -Milliseconds 100
+        }
+        if ([ShengyuSmokeWindow]::IsWindowVisible($window)) { throw 'Could not hide isolated test window' }
+        $secondary = Start-Process -FilePath $app -ArgumentList ('"' + $fixture + '"') -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $run 'secondary.log')
+        $null = $secondary.Handle
+        if (!$secondary.WaitForExit(20000) -or $secondary.ExitCode -ne 0) { throw 'Second instance did not forward' }
+        for ($n = 0; $n -lt 300 -and !$primary.HasExited; $n++) {
+            if ([ShengyuSmokeWindow]::IsWindowVisible($window) -and (Test-FixtureSaved $env:SHENGYU_RUST_HOME)) { break }
+            Start-Sleep -Milliseconds 100
+        }
+        if ($primary.HasExited -or $n -ge 300) { throw 'Failed to restore and import into primary window' }
+        Write-Host 'PASS restored hidden window and transferred one Unicode file'
+        [void][ShengyuSmokeWindow]::PostMessageW($window,0x0010,[IntPtr]::Zero,[IntPtr]::Zero)
+        if (!$primary.WaitForExit(20000) -or $primary.ExitCode -ne 0 -or (Test-Path -LiteralPath $windowPath)) {
+            throw 'Primary instance failed to close cleanly'
+        }
+        Write-Host 'PASS clean exit and lock release'
+    } finally {
+        Close-SmokeProcess $secondary
+        Close-SmokeProcess $primary
+    }
+}
+
+try {
+    Add-Type -AssemblyName System.Drawing
+    Write-Host "Isolated smoke test files and screenshots in $run"
+    $env:SHENGYU_RUST_HOME = $profileRoot
+    New-SilentFixture
+    Invoke-ShengyuScreen 'library' -ImportAudio
+    if (!(Test-FixtureSaved $profileRoot)) { throw 'Unicode audio and sidecar import failed' }
+    $screens = @('home','now')
+    if ($AllScreens) {
+        $screens += @('daily','dailysongs','stories','latest','report','radio','settings','charts',
+            'time','favorites','search','searchbox','versions','lyrics','queue','menu','poster',
+            'eq','mv','artist','album','light')
+    }
+    foreach ($screen in $screens) { Invoke-ShengyuScreen $screen }
+    if (!(Test-FixtureSaved $profileRoot)) { throw 'Restart did not retain the imported track' }
+    Write-Host 'PASS local track and LRC survived restart'
+    if ($SingleInstance) { Test-ShengyuInstance }
+} finally {
+    $env:SHENGYU_RUST_HOME = $previousHome
+    $env:SHENGYU_SCREEN = $previousScreen
+    $env:SHENGYU_CAPTURE = $previousCapture
+}

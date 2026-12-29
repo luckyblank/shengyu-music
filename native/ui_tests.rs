@@ -68,6 +68,10 @@ fn native_controls_route_pointer_events_even_in_a_wide_window() {
     h.frame(vec![]);
     h.click(94., 387.);
     assert_eq!(h.app.page, Page::Liked);
+    h.app
+        .playback
+        .blocked
+        .insert("editor-0".into(), std::time::Instant::now());
     h.click(412., 343.);
     assert!(h.app.panel == Panel::Metadata);
     assert!(!h.app.loaded);
@@ -105,6 +109,7 @@ fn native_controls_route_pointer_events_even_in_a_wide_window() {
         Page::Settings,
         Page::Now,
         Page::Artist,
+        Page::Album,
         Page::Search,
         Page::Mv,
     ] {
@@ -124,6 +129,46 @@ fn native_controls_route_pointer_events_even_in_a_wide_window() {
         h.app.panel = panel;
         h.frame(vec![]);
     }
+}
+
+#[test]
+fn search_field_handles_chinese_text_submit_and_escape_badge_with_window_padding() {
+    let mut h = Harness::new();
+    h.padding = vec2(74., 53.);
+    h.frame(vec![]);
+    h.click(411., 38.);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert!(h.app.panel == Panel::Search);
+    h.frame(vec![Event::Text("郭顶".into())]);
+    assert_eq!(h.app.query, "郭顶");
+    assert!(h.app.results().songs.contains(&"editor-0".to_owned()));
+    h.frame(vec![Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::default(),
+    }]);
+    assert_eq!(h.app.page, Page::Search);
+    assert_eq!(h.app.s.searches, ["郭顶"]);
+    assert!(h.app.panel == Panel::None);
+    h.click(442., 38.);
+    for _ in 0..22 {
+        h.frame(vec![])
+    }
+    assert!(h.app.panel == Panel::Search);
+    h.click(828., 38.);
+    assert!(h.app.panel == Panel::None);
+    h.app.open_search();
+    h.frame(vec![]);
+    h.click(100., 400.);
+    assert!(h.app.panel == Panel::None);
+    assert_eq!(
+        h.app.page,
+        Page::Search,
+        "outside click must not pass through the scrim"
+    );
 }
 
 #[test]
