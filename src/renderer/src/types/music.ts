@@ -11,6 +11,7 @@ export type AppPage =
   | 'daily'
   | 'artist'
   | 'report'
+  | 'timemachine'
   | 'settings'
   | 'playlist'
 
@@ -50,10 +51,12 @@ export interface Track {
   format?: string
   /** 本地文件磁盘路径（仅本地曲目） */
   path?: string
-  /** 音源地址（本地走 shengyu-media:// 协议；在线为 https 直链） */
+  /** 音源地址（本地走 shengyu-media:// 协议；在线为解析后的代理地址；电台为代理 HLS 播放列表） */
   url?: string
   /** 在线音源：目标域名支持 CORS 时为 true，否则不走 Web Audio 通路 */
   cors?: boolean
+  /** HLS 流（电台）：url 是 m3u8 播放列表，需 hls.js 经 MSE 挂载，不能直接喂给 <audio> */
+  hls?: boolean
   lyricsPath?: string
   addedAt?: number
   /** 演示曲合成配方 */
@@ -62,7 +65,7 @@ export interface Track {
   rank?: number
   /** 风格标签（仅在线榜单曲目） */
   genre?: string
-  /** 平台真实播放量（仅在线榜单曲目，来自 Audius，非本地统计） */
+  /** 热度值（仅在线榜单曲目，网易云 pop 0-100，非播放量） */
   playCount?: number
   /** 平台真实收藏人数 */
   favoriteCount?: number

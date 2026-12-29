@@ -5,7 +5,7 @@ import CoverArt from './CoverArt.vue'
 import LyricsPane from './LyricsPane.vue'
 import * as playerStore from '../stores/player'
 import { trackById, attachLyrics, clearLyrics, customLyrics } from '../stores/library'
-import { lyricsTrackId } from '../stores/ui'
+import { openPosterFor, lyricsTrackId } from '../stores/ui'
 import type { Track } from '../types/music'
 
 /**
@@ -35,6 +35,10 @@ const clearCustom = (): void => {
 
 const openDesktopLyrics = (): void => {
   void window.shengyu.enterDesktopLyrics()
+}
+
+const openPoster = (): void => {
+  if (track.value) openPosterFor(track.value.id)
 }
 </script>
 
@@ -74,6 +78,9 @@ const openDesktopLyrics = (): void => {
         <AppIcon name="file" :size="15" />{{
           hasCustom || track?.lyricsPath ? '更换歌词文件' : '导入 LRC 歌词'
         }}
+      </button>
+      <button class="secondary-button" title="把歌词做成可分享的海报图" @click="openPoster">
+        <AppIcon name="image" :size="15" />歌词海报
       </button>
       <button class="secondary-button" title="在桌面显示悬浮歌词" @click="openDesktopLyrics">
         <AppIcon name="lyrics" :size="15" />桌面歌词
@@ -171,10 +178,18 @@ const openDesktopLyrics = (): void => {
 }
 .lyrics-panel-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 14px;
   align-items: center;
   padding-top: 14px;
   border-top: 1px solid var(--hairline);
+}
+/* 三个功能按钮 + 关闭按钮挤一行放不下：允许换行，但按钮自身不许把文字压折 */
+.lyrics-panel-actions .secondary-button,
+.lyrics-panel-actions .text-button,
+.lyrics-panel-actions .lyrics-panel-close {
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 .lyrics-close {
   width: 44px;

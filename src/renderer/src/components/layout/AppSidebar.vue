@@ -34,6 +34,7 @@ const onlineNav = computed<NavItem[]>(() => [
 
 const myNav = computed<NavItem[]>(() => [
   { page: 'favorites', label: '我喜欢', icon: 'heart', count: likedCount.value },
+  { page: 'timemachine', label: '时光机', icon: 'rewind' },
   { page: 'recent', label: '最近播放', icon: 'clock' }
 ])
 

@@ -100,14 +100,19 @@ function report(positionMs: number): void {
 export function startLyricTracker(): void {
   if (started) return
   started = true
+  // 同时盯曲目 id 与「当前曲目的自定义歌词」：在线匹配落库晚于切歌时，
+  // 桌面歌词要跟着刷新，不能停在「无歌词」状态
   watch(
-    () => player.currentTrack.value?.id,
-    async (id) => {
+    () => [
+      player.currentTrack.value?.id,
+      player.currentTrack.value ? customLyrics.value[player.currentTrack.value.id] : undefined
+    ],
+    async ([id]) => {
       lines = []
       lastReported = -1
       if (id) {
         const track = player.currentTrack.value
-        if (track) await loadForTrack(track)
+        if (track && track.id === id) await loadForTrack(track)
       } else {
         window.shengyu.reportLyricLine('', '')
       }

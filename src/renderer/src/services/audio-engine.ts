@@ -1,5 +1,5 @@
 import type { Track } from '../types/music'
-import { MediaSource } from './media-source'
+import { MediaSource, type MediaSourceProbe } from './media-source'
 import { SynthSource } from './synth-source'
 
 /**
@@ -75,6 +75,11 @@ export const FX_PRESET_LABELS: Record<FxPreset, string> = {
 const FADE_IN_S = 0.12
 const FADE_OUT_S = 0.05
 
+/** 窗口触发到淡入开始之间的预加载余量：给在线音源留出建连/缓冲时间。 */
+const CROSSFADE_PRELOAD_S = 5
+/** 预加载没赶上窗口（慢网）时，退化为对下一首做一次短淡入，避免硬切。 */
+const CROSSFADE_FALLBACK_MS = 600
+
 export class AudioEngine {
   private ctx: AudioContext | null = null
   private bus: GainNode | null = null
@@ -83,6 +88,25 @@ export class AudioEngine {
   private eqFilters: BiquadFilterNode[] = []
   private source: SynthSource | MediaSource | null = null
   private currentTrack: Track | null = null
+
+  /* ---------------------- 交叉淡入淡出（crossfade）状态 ---------------------- */
+  /** 配置的淡变时长（秒），0 = 关闭 */
+  private crossfadeSec = 0
+  /** 队列侧的候选提供者：返回下一首，返回 null 表示无可衔接曲目 */
+  private transitionProvider: (() => Track | null) | null = null
+  /** 淡入开始（状态正式切到下一首）时通知 store 做队列/记录/上报 */
+  onCrossfadeStart: ((track: Track) => void) | null = null
+  /** 已预加载、等待淡入窗口的下一首 */
+  private incoming: MediaSource | null = null
+  private incomingTrack: Track | null = null
+  private preloading = false
+  /** 预加载放弃令牌：load/dispose 之后，迟到完成的预加载必须自行销毁 */
+  private preloadSeq = 0
+  /** 正在淡出的旧音源；null 表示没有进行中的过渡 */
+  private outgoing: MediaSource | null = null
+  private transition: { startedAt: number; durationMs: number } | null = null
+  /** 本首曲目内已判定「无可衔接」或预加载失败，不再反复尝试 */
+  private declined = false
 
   private listeners: { [K in keyof EngineEvents]: Set<EngineEvents[K]> } = {
     state: new Set(),
@@ -176,32 +200,23 @@ export class AudioEngine {
   async load(track: Track, position = 0): Promise<void> {
     this.loading = true
     this.failed = false
+    // 用户主动切歌：进行中的过渡与预加载都要清场，避免旧声残留、幽灵音源泄漏
+    this.abortCrossfade()
     this.pushState()
 
     try {
       await this.source?.dispose()
       const ctx = this.ensureContext()
       this.currentTrack = track
+      // 换了曲目，上一首的「无可衔接」判定随之作废
+      this.declined = false
 
       if (track.origin !== 'demo') {
         const source = new MediaSource(track, {
           onEnded: () => this.emit('ended'),
           onDegraded: () => this.notifyDegraded()
         })
-        await source.prepare((element) => {
-          if (!this.ctx || !this.bus || !this.analyser) return null
-          try {
-            const node = this.ctx.createMediaElementSource(element)
-            node.connect(this.bus)
-            return {
-              analyser: this.analyser,
-              pullRms: () => this.pullRms()
-            }
-          } catch (error) {
-            console.warn('[engine] createMediaElementSource 失败', error)
-            return null
-          }
-        })
+        await source.prepare((element) => this.connectMediaElement(element))
         this.source = source
         this.liveSignal = source.pullRms() !== null
         // 在线/无标签音源：从已加载的音频元素回写真实时长（曲目对象为响应式，UI 自动更新）。
@@ -267,6 +282,8 @@ export class AudioEngine {
 
   async pause(): Promise<void> {
     if (!this.source) return
+    // 暂停即终止过渡：旧源销毁、新源定格，恢复播放时从当前曲目继续，行为可预期
+    this.abortCrossfade()
     if (this.source instanceof SynthSource) {
       this.source.pause()
     } else {
@@ -284,6 +301,8 @@ export class AudioEngine {
 
   async seek(toSeconds: number, silent = false): Promise<void> {
     if (!this.source || !this.currentTrack) return
+    // 拖动进度代表用户接管了这一首：终止过渡，避免新旧两首同时出声
+    this.abortCrossfade()
     const clamped = Math.max(0, Math.min(toSeconds, this.currentTrack.duration || toSeconds))
     await this.source.seek(clamped)
     if (!silent) this.pushState()
@@ -325,6 +344,19 @@ export class AudioEngine {
         0.05
       )
     }
+  }
+
+  /* ------------------------------ 交叉淡入淡出 ------------------------------ */
+
+  /** 配置淡变时长（秒）。运行中关闭会立即终止当前过渡，回普通衔接。 */
+  setCrossfade(seconds: number): void {
+    this.crossfadeSec = Math.max(0, Math.min(12, Math.round(seconds)))
+    if (this.crossfadeSec === 0) this.abortCrossfade()
+  }
+
+  /** 注册下一首候选提供者（队列策略在 store，引擎只管机制）。 */
+  setTransitionProvider(provider: (() => Track | null) | null): void {
+    this.transitionProvider = provider
   }
 
   /* ------------------------------ 音效链 ------------------------------ */
@@ -492,6 +524,168 @@ export class AudioEngine {
     return Math.sqrt(sum / data.length)
   }
 
+  /** 把音频元素挂上 Web Audio 图（load 与 crossfade 预加载共用）。 */
+  private connectMediaElement(element: HTMLAudioElement): MediaSourceProbe | null {
+    if (!this.ctx || !this.bus || !this.analyser) return null
+    try {
+      const node = this.ctx.createMediaElementSource(element)
+      node.connect(this.bus)
+      return {
+        analyser: this.analyser,
+        pullRms: () => this.pullRms()
+      }
+    } catch (error) {
+      console.warn('[engine] createMediaElementSource 失败', error)
+      return null
+    }
+  }
+
+  /* ------------------------ 交叉淡入淡出：机制实现 ------------------------ */
+
+  /**
+   * 每帧检查：到达窗口就预载下一首，到点开始重叠淡变。
+   *
+   * 只接「可定位时长的 MediaSource」：电台流时长无限、合成曲由调度器收尾，
+   * 这两类不参与淡变，按原方式自然衔接。
+   */
+  private tickCrossfade(): void {
+    if (this.transition) {
+      this.applyCrossfadeVolumes()
+      return
+    }
+    const sec = this.crossfadeSec
+    if (!sec || !this.transitionProvider || this.declined || this.preloading) return
+    const source = this.source
+    if (!(source instanceof MediaSource)) return
+    const duration = source.duration
+    if (!Number.isFinite(duration) || duration <= sec + 1) return
+    const remaining = duration - source.position
+
+    if (this.incoming) {
+      // 下一首已就绪：进入窗口（或只剩 0.35s 的兜底点）就开始淡变
+      if (remaining <= sec || remaining <= 0.35) this.beginFade(sec * 1000)
+      return
+    }
+    if (remaining > sec + CROSSFADE_PRELOAD_S) return
+
+    const track = this.transitionProvider()
+    if (!track) {
+      this.declined = true
+      return
+    }
+    this.preloading = true
+    void this.prepareIncoming(track)
+  }
+
+  /** 预加载下一首（不播放、不切状态），完成后静候淡入窗口。 */
+  private async prepareIncoming(track: Track): Promise<void> {
+    const seq = ++this.preloadSeq
+    let source: MediaSource | null = null
+    try {
+      if (track.origin === 'demo' || track.origin === 'radio') {
+        throw new Error('该来源不参与交叉淡入淡出')
+      }
+      source = new MediaSource(track, {
+        onEnded: () => this.emit('ended'),
+        onDegraded: () => this.notifyDegraded()
+      })
+      await source.prepare((element) => this.connectMediaElement(element))
+      if (seq !== this.preloadSeq) {
+        // 预加载期间用户已切歌/关引擎：这份音源作废
+        await source.dispose()
+        return
+      }
+      if (track.duration <= 0) {
+        const real = source.duration
+        if (real > 0 && Number.isFinite(real)) track.duration = Math.round(real)
+      }
+      this.incoming = source
+      this.incomingTrack = track
+    } catch (error) {
+      console.warn('[engine] 交叉淡入淡出预加载失败，本轮按普通衔接处理', error)
+      await source?.dispose()
+      this.declined = true
+    } finally {
+      this.preloading = false
+    }
+  }
+
+  /** 正式开始淡变：状态立即切到下一首（进度条/歌词/UI 同步切换），旧声在背后淡出。 */
+  private beginFade(durationMs: number): void {
+    const outgoing = this.source
+    const incoming = this.incoming
+    const track = this.incomingTrack
+    if (!incoming || !track || !(outgoing instanceof MediaSource)) return
+
+    this.incoming = null
+    this.incomingTrack = null
+    this.outgoing = outgoing
+    // 旧源的「播完」不能再触发切歌，只能收尾过渡
+    outgoing.replaceEndedHandler(() => this.finishCrossfade())
+    this.source = incoming
+    this.currentTrack = track
+    this.liveSignal = incoming.pullRms() !== null
+    this.transition = {
+      startedAt: performance.now(),
+      durationMs: Math.max(CROSSFADE_FALLBACK_MS, durationMs)
+    }
+    this.declined = false
+    this.applyCrossfadeVolumes()
+    this.pushState()
+    console.log(
+      `[engine] 交叉淡入淡出：开始衔接 → ${track.title}（${Math.round(durationMs / 1000)}s 重叠）`
+    )
+    this.onCrossfadeStart?.(track)
+  }
+
+  /** 过渡进行中每帧刷一次新旧两源的音量（element.volume 与 Web Audio 总线相乘）。 */
+  private applyCrossfadeVolumes(): void {
+    const transition = this.transition
+    if (!transition) return
+    const t = Math.min(1, (performance.now() - transition.startedAt) / transition.durationMs)
+    const master = this.muted ? 0 : this.volume
+    if (this.outgoing) {
+      this.outgoing.setRawVolume(this.outgoing.degraded ? master * (1 - t) : 1 - t)
+    }
+    if (this.source instanceof MediaSource) {
+      this.source.setRawVolume(this.source.degraded ? master * t : t)
+    }
+    if (t >= 1) this.finishCrossfade()
+  }
+
+  /** 过渡收尾：旧源销毁，新源回到正常音量，此后与普通播放无异。 */
+  private finishCrossfade(): void {
+    if (this.transition) console.log('[engine] 交叉淡入淡出：过渡完成')
+    const outgoing = this.outgoing
+    this.outgoing = null
+    this.transition = null
+    this.declined = false
+    if (outgoing) void outgoing.dispose()
+    if (this.source instanceof MediaSource) {
+      this.source.setRawVolume(this.source.degraded ? (this.muted ? 0 : this.volume) : 1)
+    }
+    this.pushState()
+  }
+
+  /** 用户接管（切歌/暂停/拖动/关引擎）：任何半途的过渡与预加载全部清场。 */
+  private abortCrossfade(): void {
+    this.preloadSeq += 1
+    const outgoing = this.outgoing
+    this.outgoing = null
+    this.transition = null
+    if (outgoing) void outgoing.dispose()
+    if (this.incoming) {
+      void this.incoming.dispose()
+      this.incoming = null
+    }
+    this.incomingTrack = null
+    this.preloading = false
+    this.declined = false
+    if (this.source instanceof MediaSource) {
+      this.source.setRawVolume(this.source.degraded ? (this.muted ? 0 : this.volume) : 1)
+    }
+  }
+
   private startRafLoop(): void {
     if (this.raf) return
     const loop = (): void => {
@@ -502,6 +696,7 @@ export class AudioEngine {
         if (this.source instanceof SynthSource && this.source.step()) {
           this.emit('ended')
         }
+        this.tickCrossfade()
         this.pushState()
       }
 
@@ -541,6 +736,9 @@ export class AudioEngine {
     this.raf = 0
     if (this.rmsLogTimer) window.clearInterval(this.rmsLogTimer)
     this.rmsLogTimer = undefined
+    this.transitionProvider = null
+    this.onCrossfadeStart = null
+    this.abortCrossfade()
     await this.source?.dispose()
     this.source = null
     this.currentTrack = null

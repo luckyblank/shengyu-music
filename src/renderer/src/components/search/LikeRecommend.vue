@@ -40,7 +40,7 @@ const isCurrent = (id: string): boolean => player.currentId.value === id
             <small>{{ track.artist }}</small>
           </span>
         </button>
-        <span class="heat">
+        <span class="heat" :title="track.playCount ? `网易云热度 ${track.playCount}` : undefined">
           <AppIcon v-if="track.playCount" class="fire" name="fire" :size="11" />
           {{ track.playCount ? formatPlays(track.playCount) : '' }}
         </span>

@@ -54,31 +54,31 @@ import type { RadioChannel } from '@shared/ipc'
 interface Mood {
   key: string
   label: string
-  /** 对应 online store 的风格键 */
-  genreKey: string
+  /** 对应 online store 的榜单键（网易云榜单歌单 id） */
+  chartKey: string
 }
 
-/** 默认露出的 7 个情绪（设计稿的那一排） */
+/** 默认露出的 7 个情绪（设计稿的那一排）；情绪 → 榜单是编辑映射 */
 const MOODS: Mood[] = [
-  { key: 'night', label: '夜晚', genreKey: 'ambient' },
-  { key: 'heal', label: '治愈', genreKey: 'rnb' },
-  { key: 'focus', label: '专注', genreKey: 'electronic' },
-  { key: 'commute', label: '通勤', genreKey: 'pop' },
-  { key: 'relax', label: '放松', genreKey: 'jazz' },
-  { key: 'sport', label: '运动', genreKey: 'house' },
-  { key: 'work', label: '工作', genreKey: 'indie' }
+  { key: 'night', label: '夜晚', chartKey: '5059642708' },
+  { key: 'heal', label: '治愈', chartKey: '3778678' },
+  { key: 'focus', label: '专注', chartKey: '71384707' },
+  { key: 'commute', label: '通勤', chartKey: '19723756' },
+  { key: 'relax', label: '放松', chartKey: '71385702' },
+  { key: 'sport', label: '运动', chartKey: '1978921795' },
+  { key: 'work', label: '工作', chartKey: '3779629' }
 ]
 
 /**
  * 「···」后面的情绪。
- * 情绪词比流派细，允许多个情绪落到同一风格上；选中态按 key 判定，所以 夜晚 / 深夜 不会互相点亮。
+ * 情绪词比榜单细，允许多个情绪落到同一张榜上；选中态按 key 判定，所以 夜晚 / 深夜 不会互相点亮。
  */
 const MORE_MOODS: Mood[] = [
-  { key: 'late', label: '深夜', genreKey: 'ambient' },
-  { key: 'noon', label: '午后', genreKey: 'jazz' },
-  { key: 'party', label: '派对', genreKey: 'house' },
-  { key: 'street', label: '街头', genreKey: 'hiphop' },
-  { key: 'rock', label: '摇滚', genreKey: 'rock' }
+  { key: 'late', label: '深夜', chartKey: '5059642708' },
+  { key: 'noon', label: '午后', chartKey: '71384707' },
+  { key: 'party', label: '派对', chartKey: '1978921795' },
+  { key: 'street', label: '街头', chartKey: '991319590' },
+  { key: 'rock', label: '摇滚', chartKey: '5059633707' }
 ]
 
 const HERO_LINES: [string, string][] = [
@@ -415,12 +415,12 @@ const openBasis = (): void => {
 const selectMood = (mood: Mood): void => {
   if (activeMood.value?.key === mood.key) {
     activeMood.value = null
-    // 取消情绪后回到总榜，否则心情歌单会停在上一情绪的风格上而界面上没有任何标记
-    online.selectGenre(online.chartGenres[0].key)
+    // 取消情绪后回到总榜，否则心情歌单会停在上一情绪的榜单上而界面上没有任何标记
+    online.selectChart(online.chartList[0].key)
     return
   }
   activeMood.value = mood
-  online.selectGenre(mood.genreKey)
+  online.selectChart(mood.chartKey)
 }
 
 const onDocumentDown = (event: MouseEvent): void => {

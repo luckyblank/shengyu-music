@@ -2,6 +2,7 @@ import { ref, watch } from 'vue'
 import type { AppPage } from '../types/music'
 import { engine, EQ_PRESETS, FX_PRESET_LABELS, type FxPreset } from '../services/audio-engine'
 import * as player from './player'
+import { setPrivateSessionGate } from './library'
 
 /**
  * UI store：页面导航、面板开关、Toast、均衡器、睡眠定时器。
@@ -28,6 +29,12 @@ export const mvOpen = ref(false)
 /** 歌手聚合页当前艺人 */
 export const artistPage = ref<string | null>(null)
 /**
+ * 歌词海报弹窗：打开时锚定的曲目（null = 跟随当前播放）。
+ * 独立于 panelRefs 的居中弹窗 —— 它不该被「打开队列收起歌词」这类互斥逻辑误伤。
+ */
+export const posterOpen = ref(false)
+export const posterTrackId = ref<string | null>(null)
+/**
  * 当前打开的歌单。
  * 必须放在 store 而非 App.vue 的局部 ref —— 侧栏选中态依赖它，
  * 拆出 AppSidebar 后没有别的通道。
@@ -41,8 +48,6 @@ export function openPlaylist(id: string): void {
 }
 /** 搜索历史（持久化，最近 10 条） */
 export const searchHistory = ref<string[]>([])
-/** 已关注的主播（SomaFM dj 原值，持久化） */
-export const followedHosts = ref<string[]>([])
 export const sleepEndsAt = ref(0)
 
 /* --------------------------------- 主题 --------------------------------- */
@@ -96,6 +101,27 @@ export function setLyricsColor(color: string): void {
   window.shengyu.saveState({ settings: { lyricsColor: color } } as never)
 }
 
+/* ------------------------------ 私密收听 ------------------------------ */
+
+/**
+ * 私密收听（Spotify Private Session 同款）：开启期间不记录最近播放、
+ * 每日日志与听歌画像，收藏/歌单/队列不受影响。落盘持久化，尊重用户上一选择。
+ */
+export const privateSession = ref(false)
+
+export function setPrivateSession(value: boolean): void {
+  privateSession.value = value
+  window.shengyu.saveState({ settings: { privateSession: value } } as never)
+  toast(
+    value ? '已开启私密收听：收听历史与画像暂停记录' : '已关闭私密收听，恢复收听记录',
+    value ? 'success' : 'info'
+  )
+}
+
+export function togglePrivateSession(): void {
+  setPrivateSession(!privateSession.value)
+}
+
 /* ------------------------------ 搜索历史 ------------------------------ */
 
 export function pushSearchHistory(query: string): void {
@@ -117,21 +143,6 @@ export function clearSearchHistory(): void {
 export function removeSearchHistory(query: string): void {
   searchHistory.value = searchHistory.value.filter((item) => item !== query)
   window.shengyu.saveState({ settings: { searchHistory: [...searchHistory.value] } } as never)
-}
-
-/**
- * 关注/取关电台主播。
- * 展开成普通数组再交给 saveState —— 响应式代理跨 contextBridge 无法克隆。
- */
-export function toggleFollowHost(name: string): void {
-  const host = name.trim()
-  if (!host) return
-  const next = followedHosts.value.includes(host)
-    ? followedHosts.value.filter((item) => item !== host)
-    : [...followedHosts.value, host]
-  followedHosts.value = next
-  window.shengyu.saveState({ settings: { followedHosts: [...next] } } as never)
-  toast(followedHosts.value.includes(host) ? `已关注 ${host}` : `已取消关注 ${host}`, 'success')
 }
 
 /**
@@ -176,6 +187,16 @@ export function openMv(): void {
   openPanel('mv')
 }
 
+/** 打开歌词海报弹窗；不传曲目时锚定当前播放。 */
+export function openPosterFor(trackId?: string | null): void {
+  posterTrackId.value = trackId ?? player.currentId.value ?? null
+  posterOpen.value = true
+}
+
+export function closePoster(): void {
+  posterOpen.value = false
+}
+
 /** 打开一个面板并关闭其余面板（右侧面板会互相遮挡，必须互斥）。 */
 export function openPanel(name: PanelName): void {
   // 搜索浮层也算同类浮层，而且它的遮罩停在播放条上方 —— 不一起收起来的话，
@@ -213,6 +234,7 @@ export const pageTitle = (page: AppPage): string =>
     daily: '每日推荐',
     artist: '歌手',
     report: '听歌报告',
+    timemachine: '时光机',
     settings: '设置',
     playlist: '歌单'
   })[page]
@@ -324,16 +346,18 @@ export async function hydrateUi(state: {
   fx: string
   lyricsColor: string
   searchHistory: string[]
-  followedHosts: string[]
+  privateSession: boolean
 }): Promise<void> {
   // 启动即收敛：所有浮层面板一律关闭，只有用户点击才打开
   closeAllPanels()
+  // 私密收听门禁此刻就位：recordPlay 据此决定是否落笔
+  setPrivateSessionGate(() => privateSession.value)
+  privateSession.value = state.privateSession === true
   // 每次启动都落在发现音乐，不恢复上次停留的页面；history 一并复位，
   // 否则「返回」会退到上一次会话访问过的页面（activePage 是模块级 ref，热更新时不重置）
   activePage.value = 'discover'
   history.value = ['discover']
   searchHistory.value = Array.isArray(state.searchHistory) ? state.searchHistory.slice(0, 10) : []
-  followedHosts.value = Array.isArray(state.followedHosts) ? state.followedHosts.slice(0, 20) : []
   eqEnabled.value = state.equalizer.enabled
   eqPreset.value = state.equalizer.preset
   if (state.equalizer.gains?.length === 5) eqGains.value = [...state.equalizer.gains]

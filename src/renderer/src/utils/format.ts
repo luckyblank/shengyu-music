@@ -63,3 +63,32 @@ export const greeting = (): string => {
 
 /** 本地日期 YYYY-MM-DD，用于榜单快照比对。 */
 export const todayKey = (): string => new Date().toISOString().slice(0, 10)
+
+/**
+ * 本地时区的 YYYY-MM-DD。
+ * todayKey 走 UTC（榜单快照沿用），播放日志必须按用户所在的「今天」记账，
+ * 否则每天 0-8 点听的歌都会被记到昨天头上。
+ */
+export const localDayKey = (date = new Date()): string => {
+  const year = date.getFullYear()
+  const month = String(date.getMonth() + 1).padStart(2, '0')
+  const day = String(date.getDate()).padStart(2, '0')
+  return `${year}-${month}-${day}`
+}
+
+/** 本地日期的展示名：今天 / 昨天 / 8月30日 周六。 */
+export const friendlyDay = (key: string): string => {
+  const today = localDayKey()
+  const yesterday = localDayKey(new Date(Date.now() - 86_400_000))
+  if (key === today) return '今天'
+  if (key === yesterday) return '昨天'
+  const [year, month, day] = key.split('-').map(Number)
+  if (!year || !month || !day) return key
+  const weekday = new Date(year, month - 1, day).toLocaleDateString('zh-CN', { weekday: 'long' })
+  const label = new Date(year, month - 1, day).toLocaleDateString('zh-CN', {
+    month: 'long',
+    day: 'numeric'
+  })
+  // 跨年的日子把年份带上，时光机才有「回到过去」的实感
+  return year === new Date().getFullYear() ? `${label} ${weekday}` : `${year}年${label} ${weekday}`
+}

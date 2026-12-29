@@ -4,10 +4,16 @@
     <meta charset="UTF-8" />
     <meta name="theme-color" content="#edf2f7" />
     <title>声屿音乐</title>
-    <!-- https://developer.mozilla.org/en-US/docs/Web/HTTP/CSP -->
+    <!--
+      CSP 说明（上游全部为国内可直连的公开接口）：
+      - img-src 放行网易云封面 CDN（p1/p2.music.126.net），仅 <img> 展示；
+      - media-src 只留本地协议（在线音频经主进程代理，电台 HLS 经代理后由 hls.js 喂 MSE，无 src）；
+      - connect-src 需要 shengyu-media:（hls.js 在渲染层拉取代理后的 m3u8 与媒体段）；
+      - worker-src blob: 给 hls.js 的 worker 兜底（当前配置 enableWorker:false，防御性保留）。
+    -->
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: shengyu-media: https://somafm.com https://*.somafm.com; media-src 'self' shengyu-media: https://archive.org https://*.archive.org https://www.soundhelix.com https://ice1.somafm.com https://ice2.somafm.com https://stream.radioparadise.com"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: shengyu-media: https://*.music.126.net https://*.126.net; media-src 'self' shengyu-media:; connect-src 'self' shengyu-media:; worker-src 'self' blob:"
     />
   </head>
 

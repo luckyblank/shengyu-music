@@ -52,15 +52,26 @@ MediaSource ─┘        （60/250/1k/4k/12k Hz）    （音量/淡入淡出）
 - 音量/暂停/恢复统一走 `masterGain.setTargetAtTime`（≈60ms），杜绝爆音。
 - 均衡器：5 个 peaking 滤波器，`setEqualizer(enabled, gains)` 以 50ms 时间常数平滑过渡。
 
-## 4. 与上层的关系
+## 4. 交叉淡入淡出（crossfade）
+
+旧曲最后 N 秒与新曲开头重叠过渡（`settings.crossfadeSec`，默认 6s，0 = 关闭）。机制全部在引擎，队列策略留在 store：
+
+- **窗口检测**：RAF 循环内 `tickCrossfade()`。仅「可定位时长的 MediaSource」参与（电台流时长无限、合成曲由调度器收尾，均排除）；`remaining ≤ crossfadeSec + 5s` 时向 store 的 `transitionProvider` 要下一首候选并**预加载**（`prepareIncoming`，建连余量 5s），`remaining ≤ crossfadeSec` 时 `beginFade`。
+- **状态即切**：`beginFade` 把 `this.source`/`this.currentTrack` 立即换成新曲 —— 进度条、歌词、SMTC 全部跟着切，旧声在背后淡出（Spotify 同款观感）；同时回调 `onCrossfadeStart` 让 store 做队列/记录/上报，**不走** `load()`。
+- **音量斜坡**：新旧两源各用 `element.volume` 每帧线性斜坡 —— 该值与 Web Audio 总线/EQ/音效链天然相乘，降级直连的音源也走同一条路（乘 master 音量）；过渡结束恢复满幅。
+- **收尾**：旧源的 `ended` 回调被 `replaceEndedHandler` 换成 `finishCrossfade`（不能再触发 store 的切歌），自然播完或斜坡到点即销毁旧源。
+- **安全语义**：用户主动切歌/暂停/拖动 → `abortCrossfade()` 清场（进行中的过渡与预加载一并销毁，不产生幽灵音频）；预加载迟到完成按 `preloadSeq` 令牌自毁；预加载失败 `declined` 本轮不再重试；运行中把秒数调成 0 立即终止当前过渡。
+
+## 5. 与上层的关系
 
 ```text
-stores/player.ts（队列策略：随机/循环/下一首）
+stores/player.ts（队列策略：随机/循环/下一首/crossfade 候选）
     ↓ engine.load / play / pause / seek
-services/audio-engine.ts（时钟、总线、事件）
+services/audio-engine.ts（时钟、总线、事件、淡变机制）
     ↓
 SynthSource / MediaSource
 ```
 
-- 引擎只认识"当前一首曲目"；"播完下一首播什么"是 player store 的策略（随机不重复、列表循环边界、单曲循环重播）。
+- 引擎只认识"当前一首曲目"；"播完下一首播什么"是 player store 的策略（随机不重复、列表循环边界、单曲循环重播）。crossfade 的候选由 `crossfadeCandidate()` 提供并与 `next()` 同源 —— 随机模式下候选在预加载时就掷定（淡变一旦开始即预提交），引擎不重掷。
 - 组件（PlayerBar / Visualizer / LyricsPane…）不直接碰引擎，只读 store 与订阅频谱事件。
+- 歌词文本的来源优先级（custom → 演示内置 → 侧车）对在线匹配无感知：`services/auto-lyrics.ts` 命中后写入 `customLyrics`，面板与桌面歌词的 watch 同时盯「曲目 id + 当前曲目的 custom 文本」，落库即刷新。

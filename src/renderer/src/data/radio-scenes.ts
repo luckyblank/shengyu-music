@@ -2,10 +2,10 @@ import type { RadioChannel } from '@shared/ipc'
 import type { CoverVariant } from '../types/music'
 
 /**
- * 电台页的编排数据：场景、节目单轮转、主播聚合。
+ * 电台页的编排数据：场景与分时频道推荐。
  *
- * 这里**不存任何数字** —— 频道名、简介、分类、在线人数全部取 SomaFM 接口的实时值。
- * 只有「场景标题」「节目单怎么排」属于编辑决策，才落成常量。
+ * 这里**不存任何数字** —— 频道名、简介、分类全部取 main/radio.ts 的真实清单。
+ * 只有「场景标题」「怎么把频道归进场景」属于编辑决策，才落成常量。
  */
 
 /** 场景电台：把「此刻在做什么」映射到真实频道，而不是凭空生成歌单。 */
@@ -14,112 +14,77 @@ export interface RadioScene {
   title: string
   subtitle: string
   cover: CoverVariant
-  /** 对应 src/main/radio.ts 里 GENRE_GROUPS 的中文组名，用来挑第一批频道 */
+  /** 对应 src/main/radio.ts 里 CNR 分组的中文组名，用来挑第一批频道 */
   group: string
   /** 补充命中词：频道 id/标题/简介/分类里出现即纳入，让场景更贴合 */
   keywords: string[]
 }
 
-/**
- * 前 6 个来自设计稿（标题与副标题逐字照搬），后 6 个按同样的句式补齐 ——
- * 「查看更多」展开的就是它们，全是真实频道，没有虚构的节目。
- */
+/** 场景按 CNR 频道的真实定位编排：每组至少覆盖一个频道，命中不了的场景会回落全部频道。 */
 export const RADIO_SCENES: RadioScene[] = [
   {
     id: 'commute',
     title: '通勤',
     subtitle: '让路途更有节奏',
     cover: 'ember',
-    group: '电子',
-    keywords: ['beat', 'blender', 'pop', 'synth']
+    group: '音乐',
+    keywords: ['流行', '音乐之声']
   },
   {
-    id: 'sleep',
-    title: '助眠',
-    subtitle: '温柔的夜间陪伴',
-    cover: 'night',
-    group: '氛围',
-    keywords: ['drone', 'deep', 'space']
+    id: 'city',
+    title: '城市漫步',
+    subtitle: '用耳朵逛一座城',
+    cover: 'tide',
+    group: '生活',
+    keywords: ['都市', '城市']
   },
   {
-    id: 'cafe',
-    title: '咖啡馆',
-    subtitle: '慵懒的午后时光',
+    id: 'hometown',
+    title: '乡音',
+    subtitle: '听见故乡的腔调',
     cover: 'sand',
-    group: '休闲',
-    keywords: ['lounge', 'bossa', 'chill', 'illinois']
+    group: '乡土',
+    keywords: ['方言', '乡音', '华语']
+  },
+  {
+    id: 'cantonese',
+    title: '粤语时光',
+    subtitle: '一湾珠江连两地',
+    cover: 'violet',
+    group: '乡土',
+    keywords: ['粤语', '香港']
+  },
+  {
+    id: 'folk',
+    title: '民族的调子',
+    subtitle: '山水之间的旋律',
+    cover: 'moss',
+    group: '音乐',
+    keywords: ['民族', '百花园']
+  },
+  {
+    id: 'memory',
+    title: '旧时光',
+    subtitle: '怀旧金曲慢慢听',
+    cover: 'night',
+    group: '生活',
+    keywords: ['怀旧', '老年', '陪伴']
   },
   {
     id: 'night',
     title: '夜晚',
     subtitle: '城市的另一面',
-    cover: 'violet',
-    group: '氛围',
-    keywords: ['dark', 'midnight', 'noir', 'secret']
-  },
-  {
-    id: 'roam',
-    title: '城市漫游',
-    subtitle: '用耳朵去旅行',
-    cover: 'tide',
-    group: '世界',
-    keywords: ['world', 'suburb', 'city', 'indie']
-  },
-  {
-    id: 'seaside',
-    title: '海边白噪音',
-    subtitle: '听见潮汐的呼吸',
-    cover: 'moss',
-    group: '氛围',
-    keywords: ['viron', 'tide', 'wave', 'space']
-  },
-  {
-    id: 'focus',
-    title: '深夜书房',
-    subtitle: '低照度的专注时光',
     cover: 'night',
-    group: '氛围',
-    keywords: ['mission', 'control', 'drone', 'spa']
+    group: '音乐',
+    keywords: ['都市', '流行']
   },
   {
-    id: 'morning',
-    title: '周末清晨',
-    subtitle: '干净的器乐与阳光',
-    cover: 'sand',
-    group: '民谣',
-    keywords: ['folk', 'americana', 'celtic', 'twangy']
-  },
-  {
-    id: 'party',
-    title: '派对时刻',
-    subtitle: '让节拍接管今晚',
+    id: 'family',
+    title: '全家一起听',
+    subtitle: '不挑人的公共频道',
     cover: 'ember',
-    group: '电子',
-    keywords: ['house', 'techno', 'cliqhop', 'sonic']
-  },
-  {
-    id: 'jazzbar',
-    title: '爵士小馆',
-    subtitle: '烟熏味的即兴',
-    cover: 'violet',
-    group: '爵士',
-    keywords: ['jazz', 'bossanova', 'sonic']
-  },
-  {
-    id: 'drums',
-    title: '远方的鼓点',
-    subtitle: '世界音乐的呼吸',
-    cover: 'tide',
-    group: '世界',
-    keywords: ['reggae', 'tiki', 'colombia', 'world']
-  },
-  {
-    id: 'vinyl',
-    title: '旧时光',
-    subtitle: '黑胶里的年代感',
-    cover: 'moss',
-    group: '复古',
-    keywords: ['70s', 'oldies', 'u80s', 'left']
+    group: '生活',
+    keywords: ['陪伴', '生活']
   }
 ]
 
@@ -160,17 +125,17 @@ export function resolveSceneChannels(
 }
 
 /**
- * 设计稿里的节目标语。
+ * 特定频道的节目标语。
  *
- * SomaFM 是 24 小时循环流，官方**没有节目表**，所以这里只保留设计稿出现过的那几条
- * （按真实频道 id 归档），其余档位一律回落到接口给的真实分类串，不编造栏目名。
+ * CNR 是 24 小时循环流，官方**没有公开节目表**，所以只给少数频道配一句真实定位描述，
+ * 其余档位一律回落到频道自己的分类串，不编造栏目名。
  */
 const SCHEDULE_TAGLINES: Record<string, string> = {
-  'soma-deepspaceone': '深空漫游 · 电子氛围',
-  'soma-darkzone': '深之境界 · 氛围音乐',
-  'soma-dronezone': '无人之境 · 环境电波',
-  'soma-synphaera': '独立厂牌精选',
-  'soma-beatblender': '电子混音时刻'
+  'cnr-zgzs': 'MusicRadio · 年轻人的音乐调频',
+  'cnr-dszs': '聆听城市的声音',
+  'cnr-xgzs': '粤语广播 · 一湾珠江连两地',
+  'cnr-lnzs': '怀旧金曲与贴心陪伴',
+  'cnr-mzzs': '多民族音乐的百花园'
 }
 
 export interface ScheduleEntry {
@@ -195,7 +160,7 @@ function hash(value: number): number {
 }
 
 /**
- * 今日节目单。
+ * 生成分时频道推荐。CNR 不提供官方节目表，所以时段只用于展示频道，不代表实际节目安排。
  *
  * 不编造节目，而是用（日期, 档位）派生的**确定性轮转**把真实频道排进「偶数小时起、两小时一档」
  * 的格子：同一天内结果固定（页面重渲染、切换分类都不会跳），跨天自动换一批。
@@ -210,7 +175,7 @@ export function buildSchedule(
   now = Date.now()
 ): ScheduleEntry[] {
   if (!channels.length) return []
-  // 先按 id 定序：接口返回顺序变了，同一天的节目单也不该跟着变
+  // 先按 id 定序：频道清单顺序变化时，同一天的展示结果也保持稳定
   const pool = [...channels].sort((a, b) => a.id.localeCompare(b.id))
   const at = new Date(now)
   const day = Math.floor(
@@ -243,54 +208,6 @@ export function buildSchedule(
     })
   }
   return entries
-}
-
-export interface RadioHost {
-  name: string
-  /** 该主播名下的真实频道 */
-  channels: RadioChannel[]
-  /** 名下频道当前在线人数合计 */
-  listeners: number
-  /** 头像用其最热频道的官方图 —— SomaFM 不提供 DJ 头像，宁可用频道图也不编造图片 */
-  avatar: string
-}
-
-/**
- * 热门主播：按接口真实 `dj` 聚合。
- *
- * 接口里有几个频道没有 dj 字段（空串），它们不进榜 —— 用「未知主播」凑数没有意义。
- * 已关注的排最前，关注按钮的即时反馈就是那一行会跳到最上面。
- */
-export function topHosts(
-  channels: RadioChannel[],
-  limit = 3,
-  followed: readonly string[] = []
-): RadioHost[] {
-  const byHost = new Map<string, RadioChannel[]>()
-  for (const channel of channels) {
-    const name = channel.dj.trim()
-    if (!name) continue
-    const list = byHost.get(name) ?? []
-    list.push(channel)
-    byHost.set(name, list)
-  }
-  const followedSet = new Set(followed)
-  return [...byHost.entries()]
-    .map(([name, list]) => {
-      const sorted = [...list].sort((a, b) => b.listeners - a.listeners)
-      return {
-        name,
-        channels: sorted,
-        listeners: sorted.reduce((sum, channel) => sum + channel.listeners, 0),
-        avatar: sorted[0]?.coverUrl ?? ''
-      }
-    })
-    .sort(
-      (a, b) =>
-        Number(followedSet.has(b.name)) - Number(followedSet.has(a.name)) ||
-        b.listeners - a.listeners
-    )
-    .slice(0, limit)
 }
 
 /**

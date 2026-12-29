@@ -9,6 +9,7 @@ import LyricsPanel from './components/LyricsPanel.vue'
 import NowPlayingView from './components/NowPlayingView.vue'
 import EqualizerPanel from './components/EqualizerPanel.vue'
 import MvView from './components/MvView.vue'
+import LyricsPosterModal from './components/LyricsPosterModal.vue'
 import SearchOverlay from './components/search/SearchOverlay.vue'
 import ToastStack from './components/ToastStack.vue'
 import PromptDialog from './components/PromptDialog.vue'
@@ -20,6 +21,7 @@ import ChartsView from './components/pages/ChartsView.vue'
 import DailyView from './components/pages/DailyView.vue'
 import ArtistView from './components/pages/ArtistView.vue'
 import ReportView from './components/pages/ReportView.vue'
+import TimeMachineView from './components/pages/TimeMachineView.vue'
 import LibraryView from './components/pages/LibraryView.vue'
 import FavoritesView from './components/pages/FavoritesView.vue'
 import RecentView from './components/pages/RecentView.vue'
@@ -33,6 +35,7 @@ import * as online from './stores/online'
 import * as player from './stores/player'
 import * as ui from './stores/ui'
 import { startLyricTracker } from './services/lyrics-tracker'
+import { startAutoLyrics } from './services/auto-lyrics'
 import type { AppPage } from './types/music'
 
 /**
@@ -52,6 +55,7 @@ const PAGES: Record<AppPage, Component> = {
   daily: DailyView,
   artist: ArtistView,
   report: ReportView,
+  timemachine: TimeMachineView,
   library: LibraryView,
   favorites: FavoritesView,
   recent: RecentView,
@@ -79,7 +83,7 @@ onMounted(async () => {
     fx: state.settings.fx ?? 'none',
     lyricsColor: state.settings.lyricsColor ?? '#172033',
     searchHistory: state.settings.searchHistory ?? [],
-    followedHosts: state.settings.followedHosts ?? []
+    privateSession: state.settings.privateSession ?? false
   })
   await player.hydratePlayer({
     trackId: state.playback.trackId,
@@ -90,10 +94,12 @@ onMounted(async () => {
     repeat: state.playback.repeat,
     queue: state.playback.queue,
     queueLabel: state.playback.queueLabel,
+    crossfadeSec: state.settings.crossfadeSec ?? 0,
     restoreOnLaunch: state.settings.restoreOnLaunch
   })
   player.bindRemoteCommands()
   startLyricTracker()
+  startAutoLyrics()
 
   // 托盘与媒体键的「收藏」指令落在当前曲目上
   window.player!.toggleLike = () => {
@@ -147,6 +153,7 @@ watch(
 
     <NowPlayingView v-if="ui.nowPlayingOpen.value" />
     <MvView v-if="ui.mvOpen.value" />
+    <LyricsPosterModal v-if="ui.posterOpen.value" />
 
     <SearchOverlay />
 

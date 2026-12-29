@@ -12,7 +12,7 @@ import {
   onlineTracks,
   removeFromLibrary
 } from '../../stores/library'
-import { demoTracks, remoteTracks } from '../../data/catalog'
+import { demoTracks } from '../../data/catalog'
 import type { Track } from '../../types/music'
 
 /** 本地音乐 —— 已从「我的音乐」移到工具区，定位是文件管理而非日常入口。 */
@@ -67,7 +67,7 @@ const dropTrack = (track: Track): void => {
         <h1>本地音乐</h1>
         <p>
           本地导入 {{ importedTracks.length }} 首 · 在线收藏 {{ onlineTracks.length }} 首 · 演示
-          {{ demoTracks.length }} 首 · 内置在线 {{ remoteTracks.length }} 首
+          {{ demoTracks.length }} 首
         </p>
       </div>
       <div class="page-actions">

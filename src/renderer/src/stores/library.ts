@@ -1,6 +1,7 @@
 import { computed, ref } from 'vue'
 import type {
   ChartSnapshot,
+  DayLogEntry,
   LocalTrackMeta,
   OnlineTrackMeta,
   PersistedPlaylist,
@@ -8,6 +9,7 @@ import type {
 } from '@shared/ipc'
 import { demoTracks, remoteTracks, defaultPlaylists, photoCover } from '../data/catalog'
 import type { CoverVariant, CoverSpec, Playlist, Track } from '../types/music'
+import { localDayKey } from '../utils/format'
 
 /**
  * 曲库 store：演示曲 + 本地导入曲 + 在线榜单曲 + 歌单 + 收藏 + 最近播放。
@@ -99,6 +101,13 @@ export const allTracks = computed<Track[]>(() => {
 })
 export const likedIds = ref(new Set<string>())
 export const recent = ref<{ id: string; at: number; count: number }[]>([])
+/**
+ * 逐次播放日志（本地日期 → 曲目 id 的追加流）。
+ * 与 recent 的 count 不同，这里保留「哪天听」的完整轨迹 —— 时光机页的热力图、
+ * 「回到某天」和随机空降都以它为唯一数据源。曲库删歌后旧条目自然解析不出曲目，
+ * 消费端过滤即可，不回改日志。
+ */
+export const dayLog = ref<DayLogEntry[]>([])
 export const playlists = ref<Playlist[]>(defaultPlaylists)
 /** 用户手动导入的歌词文本（任意曲目），key 为曲目 ID */
 export const customLyrics = ref<Record<string, string>>({})
@@ -355,6 +364,17 @@ export function clearLyrics(trackId: string): void {
   window.ui?.toast?.('已移除该曲目的歌词', 'info')
 }
 
+/**
+ * 在线歌词落库（自动匹配与面板手动搜索共用）。
+ * 与手动挂载同一存储：面板/桌面歌词的原有读取顺序（custom → 内置 → 侧车）无需感知第三种来源，
+ * 用户也能用「移除歌词」一键清掉不满意的匹配。
+ */
+export function attachLyricsText(trackId: string, text: string): void {
+  if (!text.trim()) return
+  customLyrics.value = { ...customLyrics.value, [trackId]: text }
+  persist()
+}
+
 /* ------------------------------- 持久化 ------------------------------- */
 
 let saveTimer: ReturnType<typeof setTimeout> | undefined
@@ -372,6 +392,7 @@ function persist(): void {
       liked: [...likedIds.value],
       // 响应式代理无法跨 contextBridge 克隆，必须展开为普通对象
       recent: recent.value.map((item) => ({ ...item })),
+      dayLog: dayLog.value.map((entry) => ({ ...entry })),
       playlists: playlists.value.map(serializePlaylist),
       lyricsTexts: { ...customLyrics.value },
       // 同理：响应式对象不能跨 contextBridge，逐层展开
@@ -441,6 +462,7 @@ export async function hydrateLibrary(): Promise<void> {
   onlineTracks.value = (state.onlineTracks ?? []).map(onlineMetaToTrack)
   likedIds.value = new Set(state.liked)
   recent.value = state.recent
+  dayLog.value = Array.isArray(state.dayLog) ? state.dayLog : []
   customLyrics.value = { ...(state.lyricsTexts ?? {}) }
   chartSnapshots.value = { ...(state.chartSnapshots ?? {}) }
   const stats = state.playStats
@@ -462,7 +484,18 @@ export async function hydrateLibrary(): Promise<void> {
   hydrated = true
 }
 
+/**
+ * 私密收听门禁，由 ui store 在启动时注入（避免 store 之间静态互引成环）。
+ * 开启期间 recordPlay 全部空转：最近播放、每日日志、听歌画像都不落笔。
+ */
+let privateGate: () => boolean = () => false
+
+export function setPrivateSessionGate(gate: () => boolean): void {
+  privateGate = gate
+}
+
 export function recordPlay(trackId: string): void {
+  if (privateGate()) return
   const entry = recent.value.find((item) => item.id === trackId)
   if (entry) {
     entry.count += 1
@@ -471,6 +504,13 @@ export function recordPlay(trackId: string): void {
     recent.value.unshift({ id: trackId, at: Date.now(), count: 1 })
   }
   if (recent.value.length > 200) recent.value = recent.value.slice(0, 200)
+  // 逐次播放日志：同一天连播同一首只记一次（热力图与「回到某天」队列都不需要重复条目）
+  const day = localDayKey()
+  const lastLogged = dayLog.value[dayLog.value.length - 1]
+  if (!lastLogged || lastLogged.d !== day || lastLogged.id !== trackId) {
+    dayLog.value.push({ d: day, id: trackId })
+    if (dayLog.value.length > 8000) dayLog.value = dayLog.value.slice(-8000)
+  }
   trackPlayStats(trackId)
   persist()
 }
@@ -519,6 +559,33 @@ export function commitChartSnapshot(
 export const recentTracks = computed(() =>
   recent.value.map((entry) => trackById(entry.id)).filter((track): track is Track => Boolean(track))
 )
+
+/* ------------------------------ 时光机（每日播放日志） ------------------------------ */
+
+/** 热力图数据：本地日期 → 当日播放次数（按日志条数，重复条目已在记录时合并） */
+export const playsByDay = computed<Record<string, number>>(() => {
+  const map: Record<string, number> = {}
+  for (const entry of dayLog.value) map[entry.d] = (map[entry.d] ?? 0) + 1
+  return map
+})
+
+/** 有播放记录的日子，升序 */
+export const loggedDays = computed<string[]>(() =>
+  Object.keys(playsByDay.value).sort((a, b) => a.localeCompare(b))
+)
+
+/** 某一天听过的歌（按当天首播顺序，同曲去重 —— 「回到那天」的队列不重复播同一首） */
+export const tracksOfDay = (day: string): Track[] => {
+  const seen = new Set<string>()
+  const tracks: Track[] = []
+  for (const entry of dayLog.value) {
+    if (entry.d !== day || seen.has(entry.id)) continue
+    seen.add(entry.id)
+    const track = trackById(entry.id)
+    if (track) tracks.push(track)
+  }
+  return tracks
+}
 
 export function clearRecent(): void {
   recent.value = []

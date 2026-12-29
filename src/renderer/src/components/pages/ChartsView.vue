@@ -23,7 +23,7 @@ import type { Track } from '../../types/music'
  * 设计稿里的原创榜 / ACG 榜 / 影视金曲榜在应用里没有数据源，所以不做，也不编曲目。
  */
 
-/** 本地榜的 tab key；其余 key 都对应 Audius 流派（见 CHART_GENRES） */
+/** 本地榜的 tab key；其余 key 都对应网易云榜单歌单 id（见 NETEASE_CHARTS） */
 const LOCAL_KEYS = ['new', 'hot', 'like'] as const
 type LocalTab = (typeof LOCAL_KEYS)[number]
 
@@ -31,25 +31,23 @@ const isLocalKey = (key: string): key is LocalTab => (LOCAL_KEYS as readonly str
 
 /** 常驻 tab：6 个在最小窗口（1120px）下也不折行，其余收进「更多」 */
 const PRIMARY_TABS = [
-  { key: 'all', label: '飙升榜' },
-  { key: 'new', label: '新歌榜' },
-  { key: 'hot', label: '热歌榜' },
-  { key: 'hiphop', label: '说唱榜' },
-  { key: 'electronic', label: '电音榜' },
-  { key: 'pop', label: '流行榜' }
+  { key: '19723756', label: '飙升榜' },
+  { key: '3779629', label: '新歌榜' },
+  { key: '3778678', label: '热歌榜' },
+  { key: '991319590', label: '说唱榜' },
+  { key: '1978921795', label: '电音榜' },
+  { key: '5059642708', label: '国风榜' }
 ]
 
 const MORE_TABS = [
   { key: 'like', label: '收藏榜' },
-  { key: 'rock', label: '摇滚榜' },
-  { key: 'rnb', label: 'R&B榜' },
-  { key: 'ambient', label: '氛围榜' },
-  { key: 'house', label: '浩室榜' },
-  { key: 'jazz', label: '爵士榜' },
-  { key: 'indie', label: '独立榜' }
+  { key: '2884035', label: '原创榜' },
+  { key: '71385702', label: 'ACG榜' },
+  { key: '5059633707', label: '摇滚榜' },
+  { key: '71384707', label: '古典榜' }
 ]
 
-const tab = ref('all')
+const tab = ref('19723756')
 const moreOpen = ref(false)
 
 const localTab = computed(() => (isLocalKey(tab.value) ? tab.value : null))
@@ -58,8 +56,8 @@ const moreActive = computed(() => MORE_TABS.find((item) => item.key === tab.valu
 const selectTab = (key: string): void => {
   moreOpen.value = false
   tab.value = key
-  // 本地榜不走在线取数；流派榜交给 store，缓存命中时它自己会跳过重复请求
-  if (!isLocalKey(key)) online.selectGenre(key)
+  // 本地榜不走在线取数；网易云榜单交给 store，缓存命中时它自己会跳过重复请求
+  if (!isLocalKey(key)) online.selectChart(key)
 }
 
 const onlineRows = computed(() => online.currentChart.value?.tracks ?? [])
@@ -148,9 +146,9 @@ const onGlobalKeydown = (event: KeyboardEvent): void => {
 onMounted(() => {
   document.addEventListener('mousedown', onGlobalDown)
   document.addEventListener('keydown', onGlobalKeydown)
-  // 其他页面可能已经改过 store 里的流派，先对齐再取数
-  tab.value = online.activeGenre.value
-  void online.loadChart()
+  // 首页会用情绪推荐切换共享榜单 store；排行榜入口始终从飙升榜开始。
+  tab.value = online.chartList[0].key
+  online.selectChart(tab.value)
 })
 onBeforeUnmount(() => {
   document.removeEventListener('mousedown', onGlobalDown)
@@ -214,20 +212,6 @@ onBeforeUnmount(() => {
           >
             {{ item.label }}
           </button>
-          <!-- 周期只对流派榜有意义：本地榜没有「本周 / 总榜」这回事 -->
-          <template v-if="!localTab">
-            <span class="more-sep"></span>
-            <button
-              v-for="item in online.chartPeriods"
-              :key="item.key"
-              class="more-item"
-              :class="{ active: online.activePeriod.value === item.key }"
-              role="menuitem"
-              @click="online.selectPeriod(item.key)"
-            >
-              {{ item.label }}
-            </button>
-          </template>
         </div>
       </div>
 
@@ -277,7 +261,7 @@ onBeforeUnmount(() => {
         <span class="th th-song">歌曲</span>
         <span class="th th-artist">歌手</span>
         <span class="th th-album">专辑</span>
-        <span class="th th-heat" title="热度取自平台播放量，暂不支持排序">
+        <span class="th th-heat" title="网易云热度为 0–100 指标，不是播放量">
           热度<AppIcon name="chevron-down" :size="12" />
         </span>
         <span class="th th-duration">时长</span>

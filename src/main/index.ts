@@ -7,17 +7,34 @@ import {
   screen,
   Tray,
   Menu,
-  nativeImage
+  nativeImage,
+  dialog
 } from 'electron'
+import { writeFile } from 'fs/promises'
+import { mkdirSync } from 'fs'
 import { dirname, join } from 'path'
+import { fileURLToPath } from 'url'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import icon from '../../resources/icon.png?asset'
 import thumbPrev from '../../resources/thumbar/prev.png?asset'
 import thumbNext from '../../resources/thumbar/next.png?asset'
 import thumbPlay from '../../resources/thumbar/play.png?asset'
 import thumbPause from '../../resources/thumbar/pause.png?asset'
-import { IPC, type AppState, type PlayerSyncPayload, type RemoteCommand } from '../shared/ipc'
-import { allowRoot, handleMediaProtocol, registerMediaScheme } from './media-protocol'
+import {
+  IPC,
+  MEDIA_SCHEME,
+  type AppState,
+  type PlayerSyncPayload,
+  type PosterSaveResult,
+  type RemoteCommand
+} from '../shared/ipc'
+import {
+  allowRoot,
+  handleMediaProtocol,
+  registerMediaScheme,
+  localImageDataUrl,
+  remoteCoverDataUrl
+} from './media-protocol'
 import {
   checkPaths,
   importPaths,
@@ -28,8 +45,9 @@ import {
   revealInFolder
 } from './library'
 import { flushState, loadState, saveState, statePath } from './state-store'
-import { fetchChart } from './audius'
+import { fetchChart, matchOnlineLyrics, searchOnlineLyrics } from './netease'
 import { fetchRadioChannels } from './radio'
+import { legacyUserDataPaths, prepareUserData, resolveUserDataPath } from './user-data'
 
 /** 自定义协议必须在 app ready 之前声明特权。 */
 registerMediaScheme()
@@ -332,13 +350,19 @@ function registerIpc(): void {
   ipcMain.handle(IPC.libraryCheck, (_event, paths: string[]) => checkPaths(paths))
   ipcMain.handle(IPC.libraryReveal, (_event, path: string) => revealInFolder(path))
 
-  // 在线榜单：渲染层的 CSP 不放行 connect-src，取数必须在主进程完成
-  ipcMain.handle(IPC.chartsFetch, (_event, genre: string, period: string) =>
-    fetchChart(genre, period)
-  )
+  // 在线榜单（网易云）：渲染层的 CSP 不放行 connect-src，取数必须在主进程完成
+  ipcMain.handle(IPC.chartsFetch, (_event, chartKey: string) => fetchChart(chartKey))
 
-  // 电台目录同样在主进程取数（渲染层 CSP 不放行 connect-src）
-  ipcMain.handle(IPC.radioChannels, (_event, force: boolean) => fetchRadioChannels(force))
+  // 电台目录（央广 CNR 精选静态清单）
+  ipcMain.handle(IPC.radioChannels, () => fetchRadioChannels())
+
+  // 在线歌词匹配与搜索（网易云公开接口），与榜单同一条纪律：主进程取数，失败返回空
+  ipcMain.handle(IPC.lyricsSearchOnline, (_event, query: string) => searchOnlineLyrics(query))
+  ipcMain.handle(
+    IPC.lyricsMatchOnline,
+    (_event, title: string, artist: string, album: string, duration: number, trackId: string) =>
+      matchOnlineLyrics(title, artist, album, duration, trackId)
+  )
 
   ipcMain.handle(IPC.windowMinimize, () => mainWindow?.minimize())
   ipcMain.handle(IPC.windowToggleMaximize, () => {
@@ -442,6 +466,57 @@ function registerIpc(): void {
   // 桌面歌词窗主动拉取当前颜色（解决 ready-to-show 推送与动态 import 的竞态）
   ipcMain.handle(IPC.lyricsGetColor, () => lastLyricsColor)
 
+  // 歌词海报：渲染层画好 canvas，把 dataURL 交过来，弹保存框写盘
+  ipcMain.handle(
+    IPC.posterSave,
+    async (_event, dataUrl: string, suggestedName: string): Promise<PosterSaveResult> => {
+      const match = /^data:image\/png;base64,(\S+)$/.exec(dataUrl ?? '')
+      if (!match) return { ok: false, message: '海报数据无效' }
+      if (!mainWindow) return { ok: false, message: '主窗口未就绪' }
+      const safeName = (suggestedName || '声屿歌词海报').replace(/[\\/:*?"<>|]/g, '_')
+      const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
+        title: '保存歌词海报',
+        defaultPath: join(app.getPath('pictures'), `${safeName}.png`),
+        filters: [{ name: 'PNG 图片', extensions: ['png'] }]
+      })
+      if (canceled || !filePath) return { ok: false, canceled: true }
+      try {
+        await writeFile(filePath, Buffer.from(match[1], 'base64'))
+        return { ok: true, path: filePath }
+      } catch (error) {
+        console.error('[poster] 保存失败', error)
+        return { ok: false, message: '写入文件失败' }
+      }
+    }
+  )
+
+  // 歌词海报：把封面 URL 读成 dataURL（file:// 与 shengyu-media:// 画进 canvas 会污染画布）
+  ipcMain.handle(IPC.posterReadImage, (_event, url: string): Promise<string | null> => {
+    if (typeof url !== 'string' || !url) return Promise.resolve(null)
+    try {
+      const parsed = new URL(url)
+      if (parsed.protocol === 'file:') {
+        // 只允许应用包内的资源（打包后的内置封面），别把这条通道变成任意文件读取
+        const filePath = fileURLToPath(url)
+        if (!filePath.toLowerCase().startsWith(app.getAppPath().toLowerCase())) {
+          return Promise.resolve(null)
+        }
+        return localImageDataUrl(filePath, true)
+      }
+      if (parsed.protocol === `${MEDIA_SCHEME}:`) {
+        if (parsed.hostname === 'remote') {
+          return remoteCoverDataUrl(parsed.searchParams.get('id') ?? '')
+        }
+        const token = parsed.searchParams.get('src')
+        if (!token) return Promise.resolve(null)
+        return localImageDataUrl(Buffer.from(token, 'base64url').toString('utf8'))
+      }
+    } catch {
+      return Promise.resolve(null)
+    }
+    return Promise.resolve(null)
+  })
+
   ipcMain.handle(IPC.appVersions, () => ({
     app: app.getVersion(),
     electron: process.versions.electron,
@@ -452,13 +527,37 @@ function registerIpc(): void {
   }))
 }
 
+// 先统一路径再获取单实例锁；否则 Codex 与资源管理器可能各自锁住不同的 AppData 副本。
+const legacyUserData = app.getPath('userData')
+try {
+  const userData = resolveUserDataPath(legacyUserData)
+  mkdirSync(userData, { recursive: true })
+  app.setPath('userData', userData)
+  app.setPath('sessionData', userData)
+} catch (error) {
+  dialog.showErrorBox('用户数据目录不可用', String(error))
+  app.exit(1)
+}
+
 const gotLock = app.requestSingleInstanceLock()
 if (!gotLock) {
   app.quit()
 } else {
+  try {
+    const result = prepareUserData(
+      app.getPath('userData'),
+      // 显式指定目录用于独立账号/验收，不能把真实用户数据偷偷复制进去。
+      process.env.SHENGYU_USER_DATA_DIR ? [] : legacyUserDataPaths(legacyUserData)
+    )
+    console.info(`[user-data] ${result.status}: ${result.directory}`)
+  } catch (error) {
+    dialog.showErrorBox('用户存档无法加载', `${String(error)}\n\n已停止启动，原始存档未被覆盖。`)
+    app.exit(1)
+  }
   app.on('second-instance', () => {
     if (mainWindow) {
       if (mainWindow.isMinimized()) mainWindow.restore()
+      mainWindow.show()
       mainWindow.focus()
     }
   })

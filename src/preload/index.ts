@@ -8,7 +8,9 @@ import type {
   ImportResult,
   LocalTrackMeta,
   LyricsPickResult,
+  OnlineLyricsMatch,
   PlayerSyncPayload,
+  PosterSaveResult,
   RadioChannelsResult,
   RemoteCommand
 } from '../shared/ipc'
@@ -73,13 +75,23 @@ const api = {
   pickLyrics: (): Promise<LyricsPickResult> => invoke(IPC.libraryPickLyrics),
   revealInFolder: (path: string): Promise<void> => invoke(IPC.libraryReveal, path),
 
-  // 在线榜单
-  fetchChart: (genre: string, period: string): Promise<ChartResult> =>
-    invoke(IPC.chartsFetch, genre, period),
+  // 在线榜单（网易云）
+  fetchChart: (chartKey: string): Promise<ChartResult> => invoke(IPC.chartsFetch, chartKey),
 
   // 电台目录
-  fetchRadioChannels: (force = false): Promise<RadioChannelsResult> =>
-    invoke(IPC.radioChannels, force),
+  fetchRadioChannels: (): Promise<RadioChannelsResult> => invoke(IPC.radioChannels),
+
+  // 在线歌词（网易云公开接口）：matchOnlineLyrics 用于自动匹配，searchOnlineLyrics 用于面板手动搜索
+  matchOnlineLyrics: (
+    title: string,
+    artist: string,
+    album: string,
+    duration: number,
+    trackId = ''
+  ): Promise<OnlineLyricsMatch | null> =>
+    invoke(IPC.lyricsMatchOnline, title, artist, album, duration, trackId),
+  searchOnlineLyrics: (query: string): Promise<OnlineLyricsMatch[]> =>
+    invoke(IPC.lyricsSearchOnline, query),
 
   // 无边框窗口
   minimize: (): Promise<void> => invoke(IPC.windowMinimize),
@@ -126,6 +138,11 @@ const api = {
   },
   getLyricsColor: (): Promise<string> => invoke(IPC.lyricsGetColor),
   onLyricsColor: (listener: (color: string) => void): (() => void) => on(IPC.lyricsColor, listener),
+
+  // 歌词海报
+  savePoster: (dataUrl: string, suggestedName: string): Promise<PosterSaveResult> =>
+    invoke(IPC.posterSave, dataUrl, suggestedName),
+  readPosterImage: (url: string): Promise<string | null> => invoke(IPC.posterReadImage, url),
 
   // 环境信息
   versions: (): Promise<AppVersions> => invoke(IPC.appVersions),

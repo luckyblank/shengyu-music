@@ -22,7 +22,7 @@ import type { Track } from '../../types/music'
  * 包含 > 歌手/专辑/流派命中），排序与用户选的「最热 / 歌曲名」无关 —— 否则把排序
  * 切成最热之后，这张卡就不再是「最匹配」了。
  *
- * 徽标只用两种有真实依据的说法：榜单前十或用真实播放量判定的热歌标 HOT；
+ * 徽标只用两种有真实依据的说法：榜单前十的热度榜 HOT；
  * 十四天内加入曲库的标 NEW。没有发行日期字段，所以不装作知道「新歌」。
  */
 
@@ -32,12 +32,10 @@ const track = computed<Track | null>(() => bestMatch.value)
 const liked = computed(() => (track.value ? likedIds.value.has(track.value.id) : false))
 const playing = computed(() => Boolean(track.value) && player.currentId.value === track.value?.id)
 
-/** 热：榜单前十，或播放量够高的在线曲目 */
+/** 热：当前榜单前十 */
 const isHot = computed(() => {
   const item = track.value
-  if (!item) return false
-  if (item.rank && item.rank <= 10) return true
-  return (item.playCount ?? 0) >= 500_000
+  return Boolean(item?.rank && item.rank <= 10)
 })
 
 /** 新：以「加入曲库的时间」为准，而不是编一个发行日期 */
@@ -57,7 +55,7 @@ const stats = computed(() => {
   const item = track.value
   if (!item) return ''
   const parts: string[] = []
-  if (item.playCount) parts.push(`${formatPlays(item.playCount)}次播放`)
+  if (item.playCount) parts.push(`热度 ${formatPlays(item.playCount)}`)
   if (item.favoriteCount) parts.push(`${formatPlays(item.favoriteCount)}人收藏`)
   if (item.addedAt) parts.push(`加入于 ${relativeTime(item.addedAt)}`)
   return parts.join(' · ')

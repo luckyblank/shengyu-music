@@ -4,6 +4,7 @@ import AppIcon from '../AppIcon.vue'
 import { SHORTCUTS } from '../../composables/useGlobalShortcuts'
 import { EQ_BANDS, EQ_PRESETS, gainToPct, pctToGain } from '../../services/audio-engine'
 import * as ui from '../../stores/ui'
+import * as player from '../../stores/player'
 import type { AppVersions } from '@shared/ipc'
 
 /**
@@ -26,6 +27,7 @@ const sleepMinutes = ref(0)
 
 /** 顺序与卡片自上而下的顺序一致，id 与卡片上的 id 一一对应 */
 const TABS = [
+  { id: 'playback', label: '播放', icon: 'play' },
   { id: 'sleep', label: '睡眠', icon: 'clock' },
   { id: 'look', label: '界面', icon: 'sun' },
   { id: 'fx', label: '音效', icon: 'equalizer' },
@@ -35,6 +37,22 @@ const TABS = [
 ] as const
 
 const presetNames = Object.keys(EQ_PRESETS)
+
+/** 交叉淡入淡出时长（秒），0 = 关闭。设置页直接读写 player store */
+const crossfadeSec = computed(() => player.crossfadeSec.value)
+
+const onToggleCrossfade = (): void => {
+  // 开关只在「开 = 默认 6 秒 / 关 = 0」之间切换，具体秒数交给滑杆微调
+  player.setCrossfade(crossfadeSec.value > 0 ? 0 : 6)
+}
+
+const onFadeInput = (event: Event): void => {
+  player.setCrossfade(Number((event.target as HTMLInputElement).value))
+}
+
+const onTogglePrivate = (event: Event): void => {
+  ui.setPrivateSession((event.target as HTMLInputElement).checked)
+}
 
 const sleepText = computed(() => {
   const endsAt = ui.sleepEndsAt.value
@@ -106,6 +124,57 @@ onMounted(async () => {
     </nav>
 
     <div class="grid">
+      <!-- 播放体验 -->
+      <section id="settings-playback" class="card">
+        <h2 class="card-head">
+          <span class="card-icon"><AppIcon name="play" :size="16" /></span>播放体验
+        </h2>
+        <p class="card-desc">歌曲衔接方式与收听隐私</p>
+
+        <label class="switch-row">
+          <span class="switch-copy">
+            <strong>交叉淡入淡出</strong>
+            <small>歌曲结尾与下一首开头重叠过渡，DJ 台般顺滑（Spotify / Poweramp 同款）</small>
+          </span>
+          <input
+            class="switch"
+            type="checkbox"
+            :checked="crossfadeSec > 0"
+            @change="onToggleCrossfade"
+          />
+        </label>
+        <div class="fade-row" :class="{ disabled: crossfadeSec <= 0 }">
+          <input
+            class="range fade-range"
+            type="range"
+            min="1"
+            max="12"
+            step="1"
+            :value="crossfadeSec || 6"
+            :disabled="crossfadeSec <= 0"
+            :style="{ '--range-progress': `${(((crossfadeSec || 6) - 1) / 11) * 100}%` }"
+            aria-label="交叉淡入淡出时长"
+            @input="onFadeInput"
+          />
+          <span class="fade-value">{{ crossfadeSec > 0 ? crossfadeSec : 6 }} 秒</span>
+        </div>
+        <p class="hint">电台直播与演示合成曲按原方式衔接，不参与淡变。</p>
+
+        <label class="switch-row">
+          <span class="switch-copy">
+            <strong>私密收听</strong>
+            <small>开启后暂停记录最近播放、每日日志与听歌画像（Spotify 私密会话同款）</small>
+          </span>
+          <input
+            class="switch"
+            type="checkbox"
+            :checked="ui.privateSession.value"
+            @change="onTogglePrivate"
+          />
+        </label>
+        <p class="hint">收藏、歌单与播放队列不受影响。</p>
+      </section>
+
       <!-- 睡眠定时 -->
       <section id="settings-sleep" class="card">
         <h2 class="card-head">
@@ -267,7 +336,8 @@ onMounted(async () => {
           </li>
         </ul>
         <p class="hint">
-          在线音乐来自 Audius 公开接口，电台来自 SomaFM；本地文件不会上传到任何地方。
+          在线音乐与歌词来自网易云公开接口，电台来自央广 CNR 公开直播流，国内网络直连可用；
+          本地文件不会上传到任何地方。
         </p>
       </section>
     </div>
@@ -321,13 +391,20 @@ onMounted(async () => {
   background: var(--brand);
 }
 
+/*
+ * 设置卡片用 CSS 多列布局（而非两列网格）：
+ * 网格里每行高度取两张卡的最大值，矮卡旁边必然留白；多列让每张卡独立下落、
+ * 列内连续堆叠，高度参差的卡片也能排得紧凑（对齐设置页「太分散」的反馈）。
+ * column-fill 默认 balance，浏览器会按卡片实际高度自动配平两列。
+ */
 .grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  align-items: start;
-  gap: 16px;
+  columns: 2;
+  column-gap: 16px;
 }
 .card {
+  display: flow-root;
+  break-inside: avoid;
+  margin: 0 0 16px;
   min-width: 0;
   padding: 20px 22px;
   border-radius: var(--r-lg);
@@ -482,6 +559,30 @@ onMounted(async () => {
   color: var(--on-brand);
   border-color: var(--brand);
   background: var(--brand);
+}
+
+/* 交叉淡入淡出时长滑杆 */
+.fade-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 12px;
+  transition: opacity var(--dur-2) ease;
+}
+.fade-row.disabled {
+  opacity: 0.4;
+}
+.fade-range {
+  flex: 1;
+  margin: 0;
+}
+.fade-value {
+  flex: 0 0 auto;
+  min-width: 38px;
+  color: var(--text-1);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  text-align: right;
 }
 
 .swatches {

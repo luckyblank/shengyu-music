@@ -21,10 +21,12 @@ export class MediaSource {
   private probe: MediaSourceProbe | null = null
   private pendingLoad: Promise<void> | null = null
   private failed = false
+  /** HLS 电台流的控制器：dispose 时必须销毁，否则 MSE 连接与网络轮询都会泄漏 */
+  private hls: { destroy: () => void } | null = null
 
   constructor(
     private readonly track: Track,
-    private readonly hooks: {
+    private hooks: {
       onEnded?: () => void
       onDegraded?: () => void
     } = {}
@@ -48,9 +50,33 @@ export class MediaSource {
   async prepare(connect: (element: HTMLAudioElement) => MediaSourceProbe | null): Promise<void> {
     this.audio = this.buildElement()
     if (!this.track.url) throw new Error('本地曲目缺少音源地址')
+
+    if (this.track.hls) {
+      // HLS 电台流（央广 CNR）：上游只提供 m3u8 + ts 段，<audio> 直接喂 src 播不了，
+      // 用 hls.js 解析后经 MSE 挂到同一个元素上 —— 播放/音量/分析器的既有逻辑全部复用
+      await this.prepareHls(connect)
+      return
+    }
+
     this.audio.src = this.track.url
     this.probe = connect(this.audio)
     this.audio.addEventListener('ended', this.handleEnded)
+    await this.whenUsable()
+  }
+
+  /** HLS 分支：懒加载 hls.js（绝大多数会话用不到，不进首屏包）。 */
+  private async prepareHls(
+    connect: (element: HTMLAudioElement) => MediaSourceProbe | null
+  ): Promise<void> {
+    const element = this.audio as HTMLAudioElement
+    const { default: Hls } = await import('hls.js')
+    if (!Hls.isSupported()) throw new Error('当前环境不支持 HLS 播放')
+    const hls = new Hls({ enableWorker: false })
+    this.hls = hls
+    hls.loadSource(this.track.url as string)
+    hls.attachMedia(element)
+    this.probe = connect(element)
+    element.addEventListener('ended', this.handleEnded)
     await this.whenUsable()
   }
 
@@ -79,6 +105,14 @@ export class MediaSource {
     const element = this.audio
     this.audio = null
     this.probe = null
+    if (this.hls) {
+      try {
+        this.hls.destroy()
+      } catch {
+        /* 已销毁 */
+      }
+      this.hls = null
+    }
     if (element) {
       try {
         element.pause()
@@ -99,6 +133,19 @@ export class MediaSource {
   /** 直连模式（未接入 Web Audio 图）时的音量，由引擎在音量/静音变化时调用。 */
   setRawVolume(value: number): void {
     if (this.audio) this.audio.volume = value
+  }
+
+  /** 是否已降级为直连（未接入 Web Audio 图）—— 交叉淡入淡出按此选音量通路。 */
+  get degraded(): boolean {
+    return this.probe === null
+  }
+
+  /**
+   * 交叉淡入淡出专用：把「自然播完」的回调换成引擎的过渡收尾。
+   * 旧音源退场时不能再触发切歌（store 会当成正常播完再切一次），只能标记过渡结束。
+   */
+  replaceEndedHandler(handler: () => void): void {
+    this.hooks.onEnded = handler
   }
 
   /**
@@ -130,6 +177,8 @@ export class MediaSource {
   }
 
   private degradeToDirect(): void {
+    // HLS 电台经 MSE 喂数据，不存在跨源污染，降级只会把流彻底拆坏
+    if (this.track.hls) return
     console.warn('[engine] 检测到跨源静音，降级为直连播放')
     const element = this.audio
     const wasPlaying = Boolean(element && !element.paused)

@@ -1,170 +1,116 @@
 import type { RadioChannel, RadioChannelsResult } from '../shared/ipc'
+import { MEDIA_SCHEME } from '../shared/ipc'
 
 /**
- * 声音频道：SomaFM 公开频道目录。
+ * 声音频道：央广 CNR 国家广播的公开 HLS 直连流（国内直连，无需任何代理工具）。
  *
- * SomaFM 是运行了二十多年的公播电台，46 个频道覆盖氛围、电子、爵士、世界音乐等。
- * 接口直接给出**实时在线人数**与频道简介，因此「136 人正在收听」是真的，不是装饰数字。
- *
- * 两个实测坑：
- *  - `listeners` 是**字符串**，不转 Number 直接相加会得到拼接的乱码；
- *  - 官方 `playlists` 字段给的是 .pls 播放列表文件，`<audio>` 播不了，
- *    必须自己按 `https://ice1.somafm.com/{id}-128-mp3` 构造直连流地址
- *    （已抽样验证冷门台同样可用）。
+ * 频道清单是**人工精选的静态表**（来源为 CNR 官方直播流的固定地址，逐条实测可播）：
+ *  - 国家广播没有公开的「在线人数 / 主播 / 节目单」接口，相关字段一律留空，
+ *    UI 据此隐藏对应模块 —— 不编造数字，也不虚构节目；
+ *  - 上游只提供 HLS（m3u8 + ts 段），`<audio>` 播不了，由主进程代理并重写播放列表，
+ *    渲染层用 hls.js 经 shengyu-media://radio/ 加载（见 media-protocol.ts）；
+ *  - 频道可用性随上游波动，加载失败走统一错误与重试。
  */
 
-const SOURCE = 'https://somafm.com/channels.json'
-const REQUEST_TIMEOUT = 15_000
-/** 频道列表变化很慢，但在线人数变化快，取一个折中值 */
-const CACHE_TTL = 3 * 60 * 1000
-
-/** SomaFM 的 genre 是 `ambient|electronic` 这种管道分隔串，按主类型归组。 */
-const GENRE_GROUPS: Record<string, string> = {
-  ambient: '氛围',
-  electronic: '电子',
-  jazz: '爵士',
-  rock: '摇滚',
-  alternative: '独立',
-  metal: '金属',
-  folk: '民谣',
-  americana: '乡村',
-  celtic: '凯尔特',
-  world: '世界',
-  bossanova: '波萨诺瓦',
-  reggae: '雷鬼',
-  tiki: '提基',
-  lounge: '休闲',
-  chill: '休闲',
-  pop: '流行',
-  oldies: '复古',
-  '70s': '复古',
-  hiphop: '嘻哈',
-  spoken: '电台节目',
-  news: '电台节目',
-  specials: '特别节目',
-  eclectic: '精选'
+interface CnrChannelSpec {
+  code: string
+  title: string
+  description: string
+  genre: string
+  genres: string[]
 }
 
-/**
- * 只补**标签**、不参与归组的映射。
- *
- * 这两个词（industrial / live）故意不放进 GENRE_GROUPS：那会改变 primaryGenre 的结果
- * （它们现在都落回「精选」），把分组数量整体打乱。但卡片标签上直接印英文原词很突兀，
- * 所以在这里补一份中文。
- */
-const EXTRA_GENRE_LABELS: Record<string, string> = {
-  industrial: '工业',
-  live: '现场'
-}
-
-/** 分组展示顺序：内容优先，杂项靠后。 */
-const GROUP_ORDER = [
-  '氛围',
-  '电子',
-  '休闲',
-  '爵士',
-  '独立',
-  '摇滚',
-  '金属',
-  '民谣',
-  '乡村',
-  '世界',
-  '波萨诺瓦',
-  '雷鬼',
-  '提基',
-  '嘻哈',
-  '流行',
-  '复古',
-  '电台节目',
-  '特别节目',
-  '精选'
+/** 官方频道名与简介按 CNR 公开介绍收录；分组是编辑决策（音乐 / 乡土 / 生活）。 */
+const CNR_CHANNELS: CnrChannelSpec[] = [
+  {
+    code: 'zgzs',
+    title: '音乐之声',
+    description: 'MusicRadio 音乐之声 · 全天候流行音乐调频',
+    genre: '音乐',
+    genres: ['音乐', '流行']
+  },
+  {
+    code: 'dszs',
+    title: '都市之声',
+    description: '都市之声 · 聆听城市的声音',
+    genre: '生活',
+    genres: ['生活', '都市']
+  },
+  {
+    code: 'mzzs',
+    title: '民族之声',
+    description: '民族之声 · 多民族音乐的百花园',
+    genre: '音乐',
+    genres: ['音乐', '民族']
+  },
+  {
+    code: 'zhzs',
+    title: '中华之声',
+    description: '中华之声 · 面向港澳台同胞与海外侨胞的华语广播',
+    genre: '乡土',
+    genres: ['乡土', '华语']
+  },
+  {
+    code: 'szzs',
+    title: '神州之声',
+    description: '神州之声 · 方言与乡音的空中桥梁',
+    genre: '乡土',
+    genres: ['乡土', '方言']
+  },
+  {
+    code: 'xgzs',
+    title: '香港之声',
+    description: '香港之声 · 粤语广播，一湾珠江连两地',
+    genre: '乡土',
+    genres: ['乡土', '粤语']
+  },
+  {
+    code: 'lnzs',
+    title: '老年之声',
+    description: '老年之声 · 怀旧金曲与贴心陪伴',
+    genre: '生活',
+    genres: ['生活', '怀旧']
+  }
 ]
 
-interface CacheEntry {
-  at: number
-  result: RadioChannelsResult
-}
+const GROUP_ORDER = ['音乐', '乡土', '生活']
 
-let cache: CacheEntry | null = null
-
-interface SomaChannel {
-  id?: string
-  title?: string
-  description?: string
-  genre?: string
-  dj?: string
-  listeners?: string | number
-  image?: string
-  largeimage?: string
-  lastPlaying?: string
-}
-
-function primaryGenre(raw: string): string {
-  const first = raw.split('|')[0]?.trim().toLowerCase() ?? ''
-  return GENRE_GROUPS[first] ?? '精选'
+/** 把官方流地址编成经主进程代理的协议地址（m3u8 重写 + 段转发都走它）。 */
+export function toRadioProxyUrl(code: string): string {
+  const target = `http://ngcdn001.cnr.cn/live/${code}/index.m3u8`
+  return `${MEDIA_SCHEME}://radio/?u=${Buffer.from(target, 'utf8').toString('base64url')}`
 }
 
 /**
- * 原始 genre 串 → 中文标签数组。
- * 保留接口顺序（SomaFM 把主类型放第一位），去重后交给卡片直接渲染。
+ * 组装频道目录。
+ *
+ * 与榜单不同，这里是静态精选表 —— 不需要网络请求，也不会因为上游接口波动而整页报错；
+ * 保留 async 签名与「重试」入口，未来接入动态目录时调用方无需改动。
  */
-function genreLabels(raw: string): string[] {
-  const labels = raw
-    .split('|')
-    .map((item) => {
-      const key = item.trim().toLowerCase()
-      return GENRE_GROUPS[key] ?? EXTRA_GENRE_LABELS[key] ?? item.trim()
-    })
-    .filter((item) => item.length > 0)
-  return [...new Set(labels)]
-}
-
-function toChannel(raw: SomaChannel): RadioChannel | null {
-  const id = raw.id?.trim()
-  if (!id) return null
-  return {
-    id: `soma-${id}`,
-    title: raw.title?.trim() || id,
-    description: raw.description?.trim() || '',
-    genre: primaryGenre(raw.genre ?? ''),
-    genres: genreLabels(raw.genre ?? ''),
-    dj: raw.dj?.trim() || '',
-    // 必须转数字：接口给的是字符串
-    listeners: Number(raw.listeners ?? 0) || 0,
-    coverUrl: raw.largeimage || raw.image || '',
-    // 官方 playlists 是 .pls 播放列表，这里按命名规则构造直连流
-    url: `https://ice1.somafm.com/${id}-128-mp3`,
-    lastPlaying: raw.lastPlaying?.trim() || ''
-  }
-}
-
-export async function fetchRadioChannels(force = false): Promise<RadioChannelsResult> {
-  if (!force && cache && Date.now() - cache.at < CACHE_TTL) return cache.result
-
-  const response = await fetch(SOURCE, { signal: AbortSignal.timeout(REQUEST_TIMEOUT) })
-  if (!response.ok) throw new Error(`电台目录返回 ${response.status}`)
-  const payload = (await response.json()) as { channels?: SomaChannel[] }
-  const raw = Array.isArray(payload.channels) ? payload.channels : []
-
-  // 尽力而为：单个频道字段异常只跳过它，不拖垮整个目录
-  const channels: RadioChannel[] = []
-  for (const item of raw) {
-    const channel = toChannel(item)
-    if (channel) channels.push(channel)
-  }
-  if (!channels.length) throw new Error('电台目录为空')
+export async function fetchRadioChannels(): Promise<RadioChannelsResult> {
+  const channels: RadioChannel[] = CNR_CHANNELS.map((item) => ({
+    id: `cnr-${item.code}`,
+    title: item.title,
+    description: item.description,
+    genre: item.genre,
+    genres: item.genres,
+    // 国家广播没有公开的在线人数与主播数据：留空，UI 据此隐藏对应模块
+    dj: '',
+    listeners: 0,
+    coverUrl: '',
+    url: toRadioProxyUrl(item.code),
+    lastPlaying: ''
+  }))
 
   const groups = GROUP_ORDER.map((name) => ({
     name,
     channels: channels.filter((channel) => channel.genre === name)
   })).filter((group) => group.channels.length > 0)
 
-  const result: RadioChannelsResult = {
+  return {
     updatedAt: Date.now(),
-    totalListeners: channels.reduce((sum, channel) => sum + channel.listeners, 0),
+    totalListeners: 0,
     groups,
     channels
   }
-  cache = { at: Date.now(), result }
-  return result
 }

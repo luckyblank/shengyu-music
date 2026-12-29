@@ -31,7 +31,7 @@ const props = withDefaults(
     showAlbum?: boolean
     /** 显示来源标签 */
     showOrigin?: boolean
-    /** 显示在线数据（播放量/收藏人数） */
+    /** 显示在线数据（热度/收藏人数） */
     showStats?: boolean
     /** 榜单升降 */
     trend?: RowTrend | null
@@ -70,7 +70,7 @@ const chart = computed(() => props.variant === 'chart')
 const search = computed(() => props.variant === 'search')
 /** 表格变体（榜单 / 搜索结果）共用同一套网格骨架，只有列定义与每列列号不同 */
 const table = computed(() => props.variant !== 'default')
-/** 热度列的值：本地榜传本地播放次数，在线榜回落到平台播放量 */
+/** 热度列的值：本地榜传本地播放次数，在线榜回落到平台热度 */
 const heatValue = computed(() => props.heat ?? props.track.playCount ?? 0)
 /** 前两名用品牌色，与设计稿一致；其余名次保持三级文字 */
 const topRanked = computed(() => chart.value && number.value > 0 && number.value <= 2)
@@ -169,8 +169,8 @@ const trendLabel = computed(() => {
     </span>
 
     <span v-if="showStats && !table" class="row-stats">
-      <span v-if="track.playCount" class="stat" title="平台播放量">
-        <AppIcon name="play" :size="11" />{{ formatPlays(track.playCount) }}
+      <span v-if="track.playCount" class="stat" title="平台热度（网易云 0–100）">
+        <AppIcon name="fire" :size="11" />{{ formatPlays(track.playCount) }}
       </span>
       <span v-if="track.favoriteCount" class="stat" title="平台收藏人数">
         <AppIcon name="heart" :size="11" />{{ formatPlays(track.favoriteCount) }}

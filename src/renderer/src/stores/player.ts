@@ -1,7 +1,7 @@
 import { computed, ref, watch } from 'vue'
 import type { RepeatMode, RemoteCommand } from '@shared/ipc'
 import { engine } from '../services/audio-engine'
-import { trackById, recordPlay } from './library'
+import { allTracks, recent, trackById, recordPlay } from './library'
 import type { QueueLabel, Track } from '../types/music'
 
 /**
@@ -14,6 +14,8 @@ export const queueIndex = ref(-1)
 export const queueLabel = ref<QueueLabel>('demo')
 export const shuffled = ref(false)
 export const repeatMode = ref<RepeatMode>('off')
+/** 交叉淡入淡出时长（秒），0 = 关闭；镜像自设置，engine 每次启动时同步 */
+export const crossfadeSec = ref(0)
 
 export const isPlaying = ref(false)
 export const position = ref(0)
@@ -70,14 +72,19 @@ export async function hydratePlayer(state: {
   repeat: RepeatMode
   queue: string[]
   queueLabel: string
+  crossfadeSec: number
   restoreOnLaunch: boolean
 }): Promise<void> {
   volume.value = state.volume
   muted.value = state.muted
   shuffled.value = state.shuffled
   repeatMode.value = state.repeat
+  crossfadeSec.value = Math.max(0, Math.min(12, Math.round(state.crossfadeSec ?? 0)))
   engine.setVolume(state.volume)
   engine.setMuted(state.muted)
+  engine.setCrossfade(crossfadeSec.value)
+  engine.setTransitionProvider(crossfadeCandidate)
+  engine.onCrossfadeStart = onCrossfadeStart
 
   persistedPosition.value = state.position
   persistedQueue.value = state.queue
@@ -358,6 +365,63 @@ export function toggleMuted(): void {
 
 export function cycleRepeat(): void {
   repeatMode.value = repeatMode.value === 'off' ? 'all' : repeatMode.value === 'all' ? 'one' : 'off'
+}
+
+/* ------------------------------ 交叉淡入淡出 ------------------------------ */
+
+/**
+ * 交叉淡入淡出的候选曲目（引擎在窗口期调用）。
+ * 与 next() 的选曲规则同源：单曲循环/队尾无续播返回 null；
+ * 随机模式在这里就把候选掷出来 —— 淡变一旦开始就「预提交」这首，不能再重掷。
+ */
+function crossfadeCandidate(): Track | null {
+  if (repeatMode.value === 'one' || !queue.value.length) return null
+  if (shuffled.value) {
+    if (queue.value.length < 2) return null
+    let candidate = queueIndex.value
+    while (candidate === queueIndex.value) {
+      candidate = Math.floor(Math.random() * queue.value.length)
+    }
+    return trackById(queue.value[candidate]) ?? null
+  }
+  const atEnd = queueIndex.value >= queue.value.length - 1
+  const nextIndex = atEnd ? (repeatMode.value === 'all' ? 0 : -1) : queueIndex.value + 1
+  if (nextIndex < 0) return null
+  return trackById(queue.value[nextIndex]) ?? null
+}
+
+/** 引擎在淡入开始（状态切到下一首）时回调：对齐 loadTrack 的记账，但不走 load。 */
+function onCrossfadeStart(track: Track): void {
+  const at = queue.value.indexOf(track.id)
+  if (at >= 0) queueIndex.value = at
+  currentId.value = track.id
+  recordPlay(track.id)
+  reportNowPlaying(true)
+}
+
+/** 设置交叉淡入淡出时长（秒），0 关闭；即刻生效并落盘。 */
+export function setCrossfade(seconds: number): void {
+  crossfadeSec.value = Math.max(0, Math.min(12, Math.round(seconds)))
+  engine.setCrossfade(crossfadeSec.value)
+  window.shengyu.saveState({ settings: { crossfadeSec: crossfadeSec.value } } as never)
+}
+
+/**
+ * 手气不错：掷骰子随机来一首，优先从「最近没听过」的曲子里挑。
+ * 电台是直播流不算抽奖池；曲库为空时如实提示，不硬抽。
+ */
+export function playLucky(): void {
+  const pool = allTracks.value.filter((track) => track.origin !== 'radio')
+  if (!pool.length) {
+    window.ui?.toast?.('曲库还是空的，先导入几首歌再试试手气', 'info')
+    return
+  }
+  const recentlyHeard = new Set(recent.value.slice(0, 25).map((item) => item.id))
+  const fresh = pool.filter((track) => !recentlyHeard.has(track.id))
+  const candidates = fresh.length ? fresh : pool
+  const picked = candidates[Math.floor(Math.random() * candidates.length)]
+  window.ui?.toast?.(`🎲 手气不错：${picked.title} — ${picked.artist}`, 'success')
+  void playTrack(picked)
 }
 
 export function toggleShuffle(): void {

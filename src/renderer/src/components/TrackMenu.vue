@@ -28,7 +28,8 @@ const submenuOpen = ref(false)
 
 const style = computed(() => {
   const width = 220
-  const estimatedHeight = 300
+  // 新增「生成歌词海报」后菜单又长了一行；估高偏大只是让菜单纯上移，不会盖住点击处
+  const estimatedHeight = 340
   const x = Math.min(props.state.x, window.innerWidth - width - 16)
   const y = Math.min(props.state.y, window.innerHeight - estimatedHeight - 100)
   return { left: `${Math.max(8, x)}px`, top: `${Math.max(8, y)}px` }
@@ -104,6 +105,11 @@ const viewLyrics = (): void => {
   uiStore.openLyricsFor(props.state.track.id)
   emit('close')
 }
+
+const makePoster = (): void => {
+  uiStore.openPosterFor(props.state.track.id)
+  emit('close')
+}
 </script>
 
 <template>
@@ -131,6 +137,9 @@ const viewLyrics = (): void => {
       </button>
       <button role="menuitem" @click="viewLyrics">
         <AppIcon name="lyrics" :size="15" /><span>查看歌词</span>
+      </button>
+      <button role="menuitem" @click="makePoster">
+        <AppIcon name="image" :size="15" /><span>生成歌词海报</span>
       </button>
       <div class="menu-divider"></div>
       <div class="menu-sub" @mouseenter="submenuOpen = true" @mouseleave="submenuOpen = false">

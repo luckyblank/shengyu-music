@@ -16,6 +16,10 @@
 | `library:check` | R→M invoke | `Record<path, exists>` | 启动时校验曲库文件是否仍在 |
 | `library:read-lyrics` | R→M invoke | `string \| null` | 读取 .lrc 侧车（UTF-8/GBK 自适应） |
 | `library:reveal` | R→M invoke | — | 资源管理器定位文件 |
+| `charts:fetch` | R→M invoke | `chartKey: string` | 按白名单榜单键读取网易云曲目与可播性过滤结果 |
+| `radio:channels` | R→M invoke | 无参数 | 返回内置 CNR 频道静态清单 |
+| `lyrics:search-online` | R→M invoke | `query: string` → `OnlineLyricsMatch[]` | 网易云关键词搜索（主进程取数，失败返回空） |
+| `lyrics:match-online` | R→M invoke | `title, artist, album, duration, trackId` → `OnlineLyricsMatch \| null` | 按元数据、时长与曲目 ID 自动匹配歌词 |
 | `window:minimize / toggle-maximize / close / is-maximized` | R→M invoke | — | 无边框窗口控制 |
 | `window:maximized-changed` | M→R send | `boolean` | 双击标题栏等操作引发的最大化状态同步 |
 | `player:report-state` | R→M send | `{title, artist, isPlaying}` | 托盘提示与窗口标题 |
@@ -38,13 +42,23 @@ interface AppState {
     queueLabel: string       // 队列来源标签
   }
   imported: LocalTrackMeta[] // 本地曲库（元数据，启动秒开）
+  onlineTracks: OnlineTrackMeta[] // 在线榜单曲库
   liked: string[]
   recent: { id: string; at: number; count: number }[]
+  dayLog: { d: string; id: string }[] // 每日逐次播放日志
   playlists: PersistedPlaylist[]
   equalizer: { enabled: boolean; preset: string; gains: number[] }
-  settings: { crossfade: boolean; restoreOnLaunch: boolean; trayEnabled: boolean; theme: string }
+  settings: {
+    crossfadeSec: number; privateSession: boolean
+    restoreOnLaunch: boolean; trayEnabled: boolean
+    theme: string; fx: string; lyricsColor: string; searchHistory: string[]
+  }
 }
 ```
+
+- `settings.crossfadeSec`：交叉淡入淡出秒数（0 = 关闭）；旧档的布尔 `crossfade` 由 `state-store.ts` 的 `migrateSettings` 折算（true → 6s）并从落盘结构剔除。
+- `settings.privateSession`：私密收听；开启期间渲染层 `recordPlay` 门禁空转（最近播放/每日日志/听歌画像不落笔）。
+- 状态迁移会清除旧的 `settings.followedHosts` 字段；CNR 不提供主播数据，电台不再维护主播关注列表。
 
 - 写入：原子写（tmp + rename）+ 500ms 防抖；读取失败回落默认值。
 - 渲染侧 hydrate 顺序：`hydrateLibrary()` → `validateLocalFiles()` → `hydrateUi()` → `hydratePlayer()` → `bindRemoteCommands()`。

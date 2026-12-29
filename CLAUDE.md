@@ -4,7 +4,9 @@
 
 ## 项目
 
-声屿音乐 —— 基于 Electron + Vue 3 + TypeScript、由 electron-vite 构建的桌面音乐播放器。界面文案、代码注释与文档一律使用简体中文，修改时请保持一致。本仓库已初始化为 git 仓库（远程 `luckyblank/shengyu-music`，默认分支 `main`；提交署名见[提交约定](#提交约定)），但**没有测试套件**（无 vitest/jest/playwright，无 `test` 脚本）—— 验证靠手动运行 `npm run dev`。
+声屿音乐 —— 基于 Electron + Vue 3 + TypeScript、由 electron-vite 构建的桌面音乐播放器。界面文案、代码注释与文档一律使用简体中文，修改时请保持一致。本仓库已初始化为 git 仓库（远程 `luckyblank/shengyu-music`，默认分支 `main`；提交署名见[提交约定](#提交约定)）。没有前端自动测试框架（无 vitest/jest/playwright，无 `test` 脚本），界面验证靠手动运行 `npm run dev`。
+
+用户数据路径与存档保护另有 Node 内置回归测试：`node --test scripts/test-user-data.cjs`，不需要新增测试框架；常规界面验收仍通过全新启动的应用完成。
 
 有几处「缺失」是刻意的，不是待办：没有 vue-router、没有 Pinia、没有 SQLite —— 项目规划的原则是「不提前加依赖」，V1 的实施计划明确否决了这三者。除非用户要求改变，否则继续使用现有的 `activePage` ref、模块级 ref 与 `state.json`。
 
@@ -35,7 +37,7 @@ npm install          # postinstall 会执行 electron-builder install-app-deps
 
 npm run dev          # electron-vite dev：渲染层 HMR + 主进程/预加载重载
 npm run build        # 先类型检查，再 electron-vite build → out/
-npm run start        # electron-vite preview（运行已构建的 out/）
+npm run start        # electron-vite preview（默认重新构建；加 -- --skipBuild 才直接运行 out/）
 npm run typecheck    # typecheck:node (tsc) + typecheck:web (vue-tsc)
 npm run lint         # eslint --fix，覆盖 .js/.ts/.vue
 npm run format       # prettier --write .
@@ -46,7 +48,7 @@ npm run build:unpack # 免安装目录构建，便于检查打包产物
 
 `.npmrc` 固定了 npmmirror 的 Electron 镜像（国内网络）。npm 11 会为这几个键打印 `Unknown project config` 警告，无害。没有 `npm run release` 脚本。
 
-### 没有测试套件，如何验证改动
+### 如何验证改动
 
 `npm run dev` 就是反馈回路，并且已经为验证做了埋点：
 
@@ -135,7 +137,7 @@ source → bus → EQ（5 段 peaking：60/250/1k/4k/12k）→ masterGain → fx
 
 ### 持久化
 
-[main/state-store.ts](src/main/state-store.ts) 在 `userData/state.json` 维护唯一一份 `AppState`。写入是原子的（先写 tmp 再 rename），带 500ms 防抖，并用 `migrate()` 回落到默认值，保证坏档不会卡住启动。渲染层还有两层防抖（播放器 600ms、曲库 300ms）。`will-quit` 时强制落盘再 `app.exit(0)`。
+[main/state-store.ts](src/main/state-store.ts) 在 `userData/state.json` 维护唯一一份 `AppState`。Windows 路径固定为 `%USERPROFILE%\.shengyu-music`，首次兼容普通 AppData 和 Codex MSIX 映射旧目录，详见 [启动与用户数据](docs/tech/startup-and-user-data.md)。写入是原子的（先写 tmp 再 rename），带 500ms 防抖；`migrate()` 为旧字段补默认值，只有无存档时才创建默认状态，读取失败时禁止继续保存以保留原档。渲染层还有两层防抖（播放器 600ms、曲库 300ms）。`will-quit` 时强制落盘再 `app.exit(0)`。
 
 局部补丁按 `window.shengyu.saveState({ settings: { … } } as never)` 的写法提交 —— 那个 `as never` 是这类窄补丁的既定写法，不是笔误。
 

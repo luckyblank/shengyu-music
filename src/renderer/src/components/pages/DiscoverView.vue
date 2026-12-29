@@ -38,19 +38,20 @@ interface Mood {
    * 见 AppIcon.vue 的图标集；「放松」用的 headphones 是为这张设计稿新增的。
    */
   icon: string
-  /** 对应 online store 的风格键：驱动「最新音乐」与「新歌速递」卡 */
-  genreKey: string
-  /** 对应 SomaFM 的中文分组名：驱动「情绪歌单」卡 */
+  /** 对应 online store 的榜单键（网易云榜单歌单 id）：驱动「最新音乐」与「新歌速递」卡 */
+  chartKey: string
+  /** 对应 CNR 频道的中文分组名：驱动「情绪歌单」卡 */
   radioGenre: string
 }
 
+/** 情绪 → 榜单是编辑映射：每个键都必须是 NETEASE_CHARTS 里真实存在的榜单 id */
 const MOODS: Mood[] = [
-  { key: 'night', label: '夜晚', icon: 'moon', genreKey: 'ambient', radioGenre: '氛围' },
-  { key: 'heal', label: '治愈', icon: 'heart', genreKey: 'rnb', radioGenre: '休闲' },
-  { key: 'focus', label: '专注', icon: 'disc', genreKey: 'electronic', radioGenre: '电子' },
-  { key: 'relax', label: '放松', icon: 'headphones', genreKey: 'jazz', radioGenre: '爵士' },
-  { key: 'commute', label: '通勤', icon: 'arrow', genreKey: 'pop', radioGenre: '流行' },
-  { key: 'work', label: '工作', icon: 'keyboard', genreKey: 'indie', radioGenre: '独立' }
+  { key: 'night', label: '夜晚', icon: 'moon', chartKey: '5059642708', radioGenre: '音乐' },
+  { key: 'heal', label: '治愈', icon: 'heart', chartKey: '3778678', radioGenre: '生活' },
+  { key: 'focus', label: '专注', icon: 'disc', chartKey: '71384707', radioGenre: '音乐' },
+  { key: 'relax', label: '放松', icon: 'headphones', chartKey: '71385702', radioGenre: '生活' },
+  { key: 'commute', label: '通勤', icon: 'arrow', chartKey: '19723756', radioGenre: '音乐' },
+  { key: 'work', label: '工作', icon: 'keyboard', chartKey: '3779629', radioGenre: '生活' }
 ]
 
 /** 默认点亮「夜晚」：设计稿里它就是选中态，也避免页面一进来什么都没有 */
@@ -63,8 +64,8 @@ const activeMood = ref<Mood>(MOODS[0])
 const selectMood = (mood: Mood): void => {
   if (activeMood.value.key === mood.key) return
   activeMood.value = mood
-  // selectGenre 内部会自己 loadChart，不要再单独调一次，否则同一个榜单会发两次请求
-  online.selectGenre(mood.genreKey)
+  // selectChart 内部会自己 loadChart，不要再单独调一次，否则同一个榜单会发两次请求
+  online.selectChart(mood.chartKey)
 }
 
 /* ------------------------------ 头图右上角的「···」 ------------------------------ */
@@ -108,7 +109,7 @@ const onDocumentKeydown = (event: KeyboardEvent): void => {
 
 onMounted(() => {
   void radio.loadRadioChannels()
-  online.selectGenre(activeMood.value.genreKey)
+  online.selectChart(activeMood.value.chartKey)
   document.addEventListener('mousedown', onDocumentDown)
   document.addEventListener('keydown', onDocumentKeydown)
 })
@@ -165,7 +166,7 @@ const freshTracks = computed<Track[]>(() => {
   return fromChart.length ? fromChart : allTracks.value.slice(0, 6)
 })
 
-/** 情绪歌单：当前情绪对应的 SomaFM 分组 */
+/** 情绪歌单：当前情绪对应的 CNR 电台分组 */
 const moodChannelTracks = computed<Track[]>(() =>
   radio.radioChannels.value
     .filter((channel) => channel.genre === activeMood.value.radioGenre)

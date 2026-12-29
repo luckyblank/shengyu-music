@@ -1,16 +1,19 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import AppIcon from './AppIcon.vue'
 import { demoLyrics } from '../data/catalog'
 import { parseLrc, distributeWords, emptyLyrics } from '../services/lrc'
 import * as playerStore from '../stores/player'
-import { customLyrics } from '../stores/library'
+import { attachLyricsText, customLyrics } from '../stores/library'
+import type { OnlineLyricsMatch } from '@shared/ipc'
 import type { Track } from '../types/music'
 
 /**
- * 歌词面板：演示曲内置歌词 / 用户挂载歌词 / 本地 .lrc 侧车（主进程读取）/ 无歌词占位。
+ * 歌词面板：用户挂载歌词 / 演示曲内置歌词 / 本地 .lrc 侧车（主进程读取）/ 网易云在线歌词。
  * - 不传 track 时跟随当前播放曲目，进度实时高亮；
  * - 传 track 时作为"只看歌词"浏览（不改变播放），无进度高亮。
  * 自动滚动用 scrollTop 实现（不依赖 scrollIntoView），点击行跳转（仅当前播放曲目）。
+ * 无歌词时提供「在线搜索」：自动匹配未命中或结果不满意时可手动检索挂载。
  */
 
 const props = defineProps<{ track?: Track; compact?: boolean }>()
@@ -22,6 +25,11 @@ const lyrics = ref(emptyLyrics())
 const loading = ref(false)
 const listEl = ref<HTMLElement>()
 const loadedFor = ref<string | null>(null)
+
+/** 当前曲目已挂载的自定义歌词文本（自动匹配落库后这里会变，面板随之刷新） */
+const customTextFor = computed(() =>
+  resolved.value ? customLyrics.value[resolved.value.id] : undefined
+)
 
 const activeIndex = computed(() => {
   if (!isLive.value) return -1
@@ -63,58 +71,107 @@ watch(activeIndex, (index) => {
   element.scrollTo({ top: target, behavior: 'smooth' })
 })
 
-watch(
-  () => resolved.value?.id,
-  async (id, old) => {
-    lyrics.value = emptyLyrics()
-    loadedFor.value = null
-    if (!id || old === id) return
-    const track = resolved.value as Track | null
-    if (!track) return
+async function loadLyricsFor(id: string): Promise<void> {
+  lyrics.value = emptyLyrics()
+  loadedFor.value = null
+  const track = resolved.value
+  if (!track || track.id !== id) return
 
-    // 1) 用户手动挂载的歌词（任意曲目，优先）
-    const custom = customLyrics.value[id]
-    if (custom) {
-      lyrics.value = parseLrc(custom)
+  // 1) 用户挂载 / 在线匹配落库的歌词（任意曲目，优先）
+  const custom = customLyrics.value[id]
+  if (custom) {
+    lyrics.value = parseLrc(custom)
+    loadedFor.value = id
+    return
+  }
+  // 2) 演示曲内置歌词
+  if (track.origin === 'demo') {
+    const builtin = demoLyrics[id]
+    if (builtin) {
+      lyrics.value = parseLrc(
+        builtin.lines.map(([time, text]) => `[${formatStamp(time)}]${text}`).join('\n'),
+        true
+      )
+      lyrics.value.meta = builtin.meta
+      // 演示曲无真实演唱：逐字时间按行间均匀分布（卡拉OK效果）
+      const lines = lyrics.value.lines
+      for (let i = 0; i < lines.length; i++) {
+        const next = lines[i + 1]?.time ?? lines[i].time + 4200
+        lines[i].words = distributeWords(lines[i], next - lines[i].time)
+      }
       loadedFor.value = id
+    }
+    return
+  }
+  // 3) 本地 .lrc 侧车
+  if (!track.lyricsPath) return
+  loading.value = true
+  try {
+    const text = await window.shengyu.readLyrics(track.lyricsPath)
+    // 等待读盘期间用户已切走：丢弃过期结果
+    if (resolved.value?.id !== id) return
+    if (text) {
+      lyrics.value = parseLrc(text)
+      loadedFor.value = id
+    }
+  } catch {
+    /* 无歌词文件 */
+  } finally {
+    loading.value = false
+  }
+}
+
+watch(
+  [() => resolved.value?.id, customTextFor],
+  async ([id]) => {
+    if (!id) {
+      lyrics.value = emptyLyrics()
+      loadedFor.value = null
       return
     }
-    // 2) 演示曲内置歌词
-    if (track.origin === 'demo') {
-      const builtin = demoLyrics[id]
-      if (builtin) {
-        lyrics.value = parseLrc(
-          builtin.lines.map(([time, text]) => `[${formatStamp(time)}]${text}`).join('\n'),
-          true
-        )
-        lyrics.value.meta = builtin.meta
-        // 演示曲无真实演唱：逐字时间按行间均匀分布（卡拉OK效果）
-        const lines = lyrics.value.lines
-        for (let i = 0; i < lines.length; i++) {
-          const next = lines[i + 1]?.time ?? lines[i].time + 4200
-          lines[i].words = distributeWords(lines[i], next - lines[i].time)
-        }
-        loadedFor.value = id
-      }
-      return
-    }
-    // 3) 本地 .lrc 侧车
-    if (!track.lyricsPath) return
-    loading.value = true
-    try {
-      const text = await window.shengyu.readLyrics(track.lyricsPath)
-      if (text) {
-        lyrics.value = parseLrc(text)
-        loadedFor.value = id
-      }
-    } catch {
-      /* 无歌词文件 */
-    } finally {
-      loading.value = false
-    }
+    await loadLyricsFor(id)
   },
   { immediate: true }
 )
+
+/* ------------------------------ 在线歌词搜索 ------------------------------ */
+
+const onlineOpen = ref(false)
+const onlineQuery = ref('')
+const onlineSearching = ref(false)
+const onlineError = ref('')
+const onlineResults = ref<OnlineLyricsMatch[]>([])
+
+const runOnlineSearch = async (): Promise<void> => {
+  const query = onlineQuery.value.trim()
+  if (!query || onlineSearching.value) return
+  onlineSearching.value = true
+  onlineError.value = ''
+  try {
+    const results = await window.shengyu.searchOnlineLyrics(query)
+    onlineResults.value = results.filter((item) => item.syncedLyrics || item.plainLyrics)
+    if (!onlineResults.value.length) onlineError.value = '没有找到匹配的歌词，换个关键词试试'
+  } catch {
+    onlineError.value = '歌词服务暂时不可用，稍后再试'
+  } finally {
+    onlineSearching.value = false
+  }
+}
+
+const applyOnlineResult = (item: OnlineLyricsMatch): void => {
+  const track = resolved.value
+  const text = item.syncedLyrics || item.plainLyrics
+  if (!track || !text) return
+  attachLyricsText(track.id, text)
+  window.ui?.toast?.(`已挂载「${item.trackName} — ${item.artistName}」的歌词`, 'success')
+  onlineOpen.value = false
+}
+
+const formatDuration = (seconds: number): string => {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '--:--'
+  const total = Math.round(seconds)
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`
+}
 
 function formatStamp(ms: number): string {
   const minutes = Math.floor(ms / 60000)
@@ -173,9 +230,57 @@ const seekTo = (index: number): void => {
       <span class="lyric-note-icon">♪</span>
       <p>暂无歌词</p>
       <small v-if="resolved?.origin === 'local'"
-        >把同名 .lrc 文件放在歌曲旁边，或点击下方「导入歌词」</small
+        >把同名 .lrc 文件放在歌曲旁边，或在下方在线搜索</small
       >
-      <small v-else>点击下方「导入歌词」挂载一份 .lrc 文件</small>
+      <small v-else>在下方在线搜索歌词，命中即可挂载</small>
+
+      <div v-if="!onlineOpen" class="online-entry">
+        <button class="online-toggle" @click="onlineOpen = true">
+          <AppIcon name="search" :size="14" />
+          <span>在线搜索歌词</span>
+        </button>
+      </div>
+
+      <div v-else class="online-search">
+        <form class="online-bar" @submit.prevent="runOnlineSearch">
+          <input
+            v-model="onlineQuery"
+            class="online-input"
+            type="text"
+            placeholder="曲名 歌手，如：晴天 周杰伦"
+            @keydown.escape="onlineOpen = false"
+          />
+          <button
+            class="online-go"
+            type="submit"
+            :disabled="onlineSearching || !onlineQuery.trim()"
+          >
+            <span v-if="onlineSearching" class="spinner"></span>
+            <AppIcon v-else name="search" :size="14" />
+          </button>
+        </form>
+        <p v-if="onlineError" class="online-error">{{ onlineError }}</p>
+        <ul v-if="onlineResults.length" class="online-list">
+          <li
+            v-for="item in onlineResults"
+            :key="`${item.trackName}-${item.artistName}-${item.duration}`"
+          >
+            <button class="online-hit" @click="applyOnlineResult(item)">
+              <span class="hit-copy">
+                <strong>{{ item.trackName }}</strong>
+                <small
+                  >{{ item.artistName
+                  }}<template v-if="item.albumName"> · {{ item.albumName }}</template></small
+                >
+              </span>
+              <span class="hit-meta">
+                <i v-if="item.syncedLyrics" class="hit-badge synced">逐行</i>
+                <span class="hit-dur">{{ formatDuration(item.duration) }}</span>
+              </span>
+            </button>
+          </li>
+        </ul>
+      </div>
     </div>
   </div>
 </template>
@@ -306,5 +411,136 @@ const seekTo = (index: number): void => {
   margin-top: 8px;
   font-size: 10px;
   line-height: 1.7;
+}
+
+/* 在线歌词搜索：无歌词时的自助通道 */
+.online-entry {
+  margin-top: 16px;
+}
+.online-toggle {
+  display: inline-flex;
+  height: 32px;
+  align-items: center;
+  gap: 7px;
+  padding: 0 16px;
+  border: 1px solid var(--divider);
+  border-radius: var(--r-pill);
+  color: var(--text-2);
+  background: var(--surface);
+  font-size: 12px;
+  transition:
+    color var(--dur-1) ease,
+    border-color var(--dur-1) ease;
+}
+.online-toggle:hover {
+  color: var(--text-1);
+  border-color: var(--brand);
+}
+.online-search {
+  width: min(360px, 88%);
+  margin-top: 14px;
+  text-align: left;
+}
+.online-bar {
+  display: flex;
+  gap: 6px;
+}
+.online-input {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--divider);
+  border-radius: var(--r-md);
+  color: var(--text-1);
+  background: var(--surface);
+  font-size: 12px;
+  outline: none;
+}
+.online-input:focus {
+  border-color: var(--brand);
+}
+.online-go {
+  display: grid;
+  width: 32px;
+  height: 32px;
+  flex: 0 0 auto;
+  place-items: center;
+  border: 1px solid var(--divider);
+  border-radius: var(--r-md);
+  color: var(--text-2);
+  background: var(--surface);
+}
+.online-go:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.online-error {
+  margin-top: 8px;
+  color: var(--text-2);
+  font-size: 11px;
+}
+.online-list {
+  max-height: 220px;
+  margin: 8px 0 0;
+  padding: 0;
+  overflow-y: auto;
+  border: 1px solid var(--divider);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  list-style: none;
+}
+.online-hit {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  color: var(--text-2);
+  text-align: left;
+  transition: background var(--dur-1) ease;
+}
+.online-hit:hover {
+  background: var(--surface-soft-hover);
+}
+.hit-copy {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+}
+.hit-copy strong {
+  overflow: hidden;
+  color: var(--text-1);
+  font-size: 12px;
+  font-weight: 550;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hit-copy small {
+  overflow: hidden;
+  margin-top: 1px;
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hit-meta {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 6px;
+}
+.hit-badge.synced {
+  padding: 1px 6px;
+  border-radius: var(--r-pill);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  font-size: 9px;
+  font-style: normal;
+}
+.hit-dur {
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: 10px;
 }
 </style>

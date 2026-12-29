@@ -34,7 +34,11 @@ export const IPC = {
   lyricsLine: 'lyrics:line',
   lyricsColor: 'lyrics:color',
   lyricsGetColor: 'lyrics:get-color',
+  lyricsSearchOnline: 'lyrics:search-online',
+  lyricsMatchOnline: 'lyrics:match-online',
   windowThemeBackground: 'window:theme-background',
+  posterSave: 'poster:save',
+  posterReadImage: 'poster:read-image',
   appVersions: 'app:versions'
 } as const
 
@@ -89,88 +93,81 @@ export interface LocalTrackMeta {
 }
 
 /**
- * 在线榜单流派标签。genre 直接进 Audius 接口的查询串，主进程按这份白名单校验，
- * 避免渲染层塞任意值进来。实测无数据的标签（City Pop / K-Pop / J-Pop）未收录。
+ * 在线榜单：网易云官方榜单（music.163.com 公开接口，国内直连无需代理）。
+ * key 即网易云榜单歌单 id，主进程按这份白名单校验，避免渲染层塞任意值进来。
+ * 每次加载会做一次**可播性过滤**：免费曲目才进榜（VIP 曲目拿不到外链，过滤掉而不是给个放不出来的歌）。
  */
-export const CHART_GENRES = [
-  { key: 'all', label: '全部', genre: '' },
-  { key: 'pop', label: '流行', genre: 'Pop' },
-  { key: 'electronic', label: '电子', genre: 'Electronic' },
-  { key: 'hiphop', label: '嘻哈', genre: 'Hip-Hop/Rap' },
-  { key: 'rock', label: '摇滚', genre: 'Rock' },
-  { key: 'rnb', label: 'R&B', genre: 'R&B/Soul' },
-  { key: 'ambient', label: '氛围', genre: 'Ambient' },
-  { key: 'house', label: '浩室', genre: 'House' },
-  { key: 'jazz', label: '爵士', genre: 'Jazz' },
-  { key: 'indie', label: '独立', genre: 'Indie' }
+export const NETEASE_CHARTS = [
+  { key: '19723756', label: '飙升榜' },
+  { key: '3779629', label: '新歌榜' },
+  { key: '3778678', label: '热歌榜' },
+  { key: '2884035', label: '原创榜' },
+  { key: '991319590', label: '中文说唱榜' },
+  { key: '1978921795', label: '电音榜' },
+  { key: '5059642708', label: '国风榜' },
+  { key: '71385702', label: 'ACG榜' },
+  { key: '5059633707', label: '摇滚榜' },
+  { key: '71384707', label: '古典榜' }
 ] as const
 
-/** 榜单统计周期，对应 Audius 的 time 参数。 */
-export const CHART_PERIODS = [
-  { key: 'week', label: '本周' },
-  { key: 'month', label: '本月' },
-  { key: 'allTime', label: '总榜' }
-] as const
-
-/** 一条在线曲目。音频与封面都经 shengyu-media:// 代理，渲染层不接触第三方域名。 */
+/** 一条在线曲目（网易云）。音频由主进程解析外链并代理，渲染层不接触第三方域名。 */
 export interface OnlineTrackMeta {
-  /** audius-<trackId> */
+  /** netease-<songId> */
   id: string
   title: string
   artist: string
   album: string
   /** 完整曲目时长（秒） */
   duration: number
-  /** shengyu-media:// 代理地址，可拖动进度 */
+  /** shengyu-media:// 代理地址（主进程解析外链后转发），可拖动进度 */
   url: string
-  /** shengyu-media:// 代理封面地址 */
+  /** 专辑封面直链（p1/p2.music.126.net，CSP img-src 已放行，仅展示用） */
   coverUrl: string
+  /** 网易云榜单接口没有流派字段，恒为空串（保留以兼容曲库序列化与搜索匹配） */
   genre: string
   /** 榜单名次，从 1 开始 */
   rank: number
-  /** 平台真实播放量（非本地统计，直接来自 Audius） */
+  /** 网易云「热度」pop（0-100），不是播放量 */
   playCount: number
-  /** 平台真实收藏人数 */
+  /** 该接口不提供，恒为 0（UI 已按 0 隐藏） */
   favoriteCount: number
-  /** 平台真实转发数 */
+  /** 同上，恒为 0 */
   repostCount: number
 }
 
 export interface ChartResult {
-  /** 缓存键：流派 + 周期 */
+  /** 缓存键：榜单歌单 id */
   key: string
+  /** 榜单名（如「热歌榜」） */
   genreLabel: string
+  /** 官方的更新频率描述（如「每周五更新」「刚刚更新」） */
   periodLabel: string
   updatedAt: number
-  /** 因超过时长上限被过滤掉的曲目数 */
+  /** 因 VIP/无版权被可播性过滤掉的曲目数 */
   skipped: number
   tracks: OnlineTrackMeta[]
 }
 
-/** 一个公播电台频道（SomaFM）。listeners 是接口给的实时在线人数。 */
+/**
+ * 一个电台频道：央广 CNR 国家广播的公开 HLS 直连流（国内直连，无需代理）。
+ * 公开接口不提供在线人数与主播信息，相关字段恒为空 —— UI 据此隐藏，不编造数字。
+ */
 export interface RadioChannel {
-  /** soma-<channelId> */
+  /** cnr-<频道码> */
   id: string
   title: string
   description: string
-  /** 归组后的中文分类，由接口的管道分隔 genre 取主类型而来 */
+  /** 归组后的中文分类（音乐 / 乡土 / 生活） */
   genre: string
-  /**
-   * 接口给的原始分类串，按 `|` 拆好并转成中文（如 ['氛围', '环境']）。
-   * 卡片上的标签要用它 —— 只给主分类会让「氛围 · 环境 · 实验」这类真实标签丢失。
-   */
+  /** 频道的中文标签串 */
   genres: string[]
-  /**
-   * 该频道的主播名。接口大部分频道给的是真人（如 Rusty Hodge），
-   * 少数给的是机构名或空串 —— 聚合「热门主播」时按真实值来，拿不到就跳过。
-   */
+  /** 国家广播无「主播」维度，恒为空串；热门主播区块据此整体隐藏 */
   dj: string
-  /** 实时在线收听人数（接口给的是字符串，已转数字） */
+  /** 上游不提供在线人数，恒为 0 */
   listeners: number
   coverUrl: string
-  /** icecast 直连流地址 */
+  /** 经主进程代理的 HLS 播放列表地址（m3u8 重写 + 段转发） */
   url: string
-  /** 该频道当前在播的曲目，可能为空 */
   lastPlaying: string
 }
 
@@ -258,6 +255,23 @@ export interface PersistedRecentPlay {
   count: number
 }
 
+/**
+ * 一条每日播放日志：d 为**本地**日期 YYYY-MM-DD。
+ * 与 recent 的 count 不同，这是逐次播放的事件流 —— 时光机的热力图与「回到某天」都靠它。
+ */
+export interface DayLogEntry {
+  d: string
+  id: string
+}
+
+/** 歌词海报保存结果。取消时 ok 为 false 且无 message（不算错误）。 */
+export interface PosterSaveResult {
+  ok: boolean
+  path?: string
+  canceled?: boolean
+  message?: string
+}
+
 export interface PersistedEqualizer {
   enabled: boolean
   preset: string
@@ -277,6 +291,8 @@ export interface AppState {
   onlineTracks: OnlineTrackMeta[]
   liked: string[]
   recent: PersistedRecentPlay[]
+  /** 逐次播放的事件流（本地日期），时光机页用 */
+  dayLog: DayLogEntry[]
   playlists: PersistedPlaylist[]
   equalizer: PersistedEqualizer
   /** 用户为任意曲目（演示/在线等）手动导入的歌词文本，key 为曲目 ID */
@@ -286,15 +302,19 @@ export interface AppState {
   /** 听歌画像的原始计数 */
   playStats: PlayStats
   settings: {
-    crossfade: boolean
+    /**
+     * 交叉淡入淡出（crossfade）时长，秒；0 = 关闭。
+     * 旧档里该字段曾是布尔占位（从未实现），由 state-store 的 migrate 折算成秒数。
+     */
+    crossfadeSec: number
+    /** 私密收听：开启期间不记录最近播放、每日日志与听歌画像 */
+    privateSession: boolean
     restoreOnLaunch: boolean
     trayEnabled: boolean
     theme: string
     fx: string
     lyricsColor: string
     searchHistory: string[]
-    /** 已关注的主播名（SomaFM 的 dj 字段原值），电台页「热门主播」用 */
-    followedHosts: string[]
   }
 }
 
@@ -302,6 +322,25 @@ export interface LyricsPickResult {
   canceled: boolean
   path: string | null
   text: string | null
+}
+
+/**
+ * 一条在线歌词匹配结果（网易云歌词公开接口，国内直连）。
+ * shape 与来源解耦：字段名沿用通用语义，渲染层不感知上游是谁。
+ * 歌词文本只在主进程与结果对象里流转，渲染层拿到的没有第三方域名。
+ */
+export interface OnlineLyricsMatch {
+  trackName: string
+  artistName: string
+  albumName: string
+  /** 曲目时长（秒），用于与本地曲目做匹配度判断 */
+  duration: number
+  /** 上游标记为纯音乐（无人声） */
+  instrumental: boolean
+  /** 带时间戳的同步歌词（LRC 格式），可能为空 */
+  syncedLyrics: string | null
+  /** 无时间戳的纯文本歌词，可能为空 */
+  plainLyrics: string | null
 }
 
 export const AUDIO_EXTENSIONS = [

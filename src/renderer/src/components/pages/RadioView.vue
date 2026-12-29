@@ -14,7 +14,6 @@ import {
   buildSchedule,
   cycleCover,
   resolveSceneChannels,
-  topHosts,
   weeklyPick
 } from '../../data/radio-scenes'
 import * as player from '../../stores/player'
@@ -28,12 +27,12 @@ import type { RadioScene } from '../../data/radio-scenes'
 /**
  * 电台 —— 声音频道，不是图片卡片墙。
  *
- * 频道数据来自 SomaFM 的公开目录，46 个频道全部带**实时在线人数**与一句简介。
- * 人数是真实量级（几十到几百），不做「12.4 万」这种美化 —— 拿不到就不编。
- * 分类直接采用 SomaFM 自己的流派归类，不另造维度。
+ * 频道数据来自央广 CNR 国家广播的公开直播流（静态精选清单，主进程代理 HLS 直连，
+ * 国内网络直连可用）。国家广播没有公开的「在线人数 / 主播 / 节目单」接口，
+ * 相关模块一律隐藏，不做假数字。
  *
- * 页面按设计稿重排成「主栏 + 右栏」：主栏是频道墙与场景，右栏是节目单/推荐/主播。
- * 三处设计稿里没有真实数据支撑的地方做了替换，都记在下面各自的注释里。
+ * 页面沿用「主栏 + 右栏」编排：主栏是频道墙与场景，右栏是分时频道推荐/本周推荐；
+ * 上游给不出的数据（在线人数、主播）宁可不做，也不编。
  */
 
 const activeGroup = ref<string>('全部')
@@ -41,7 +40,6 @@ const activeGroup = ref<string>('全部')
 const allLive = ref(false)
 const allScenes = ref(false)
 const scheduleCount = ref(5)
-const hostCount = ref(3)
 
 const groups = computed(() => radio.radioGroups.value)
 
@@ -85,10 +83,6 @@ const weekly = computed(() =>
     radio.radioChannels.value,
     liveList.value.map((channel) => channel.id)
   )
-)
-
-const hosts = computed(() =>
-  topHosts(radio.radioChannels.value, hostCount.value, ui.followedHosts.value)
 )
 
 /** 频道没有官方图时才用内置照片兜底，序号保证每张卡不是同一张 */
@@ -140,10 +134,6 @@ const toggleSchedule = (): void => {
   scheduleCount.value = scheduleCount.value === 5 ? 8 : 5
 }
 
-const toggleHosts = (): void => {
-  hostCount.value = hostCount.value === 3 ? 6 : 3
-}
-
 onMounted(() => void radio.loadRadioChannels())
 </script>
 
@@ -155,7 +145,7 @@ onMounted(() => void radio.loadRadioChannels())
           <div class="head-line">
             <h1>电台</h1>
             <!-- 设计稿里副标题与标题同基线并排，不是压在标题下方 -->
-            <p class="head-sub">46 路 SomaFM 公播频道，点开即听</p>
+            <p class="head-sub">国家广播 CNR 直连频道，点开即听</p>
           </div>
           <!-- 头部插画用的是设计稿自己的像素：浅粉装饰图，不做图标替代 -->
           <img class="head-art" :src="headArt" alt="" aria-hidden="true" />
@@ -199,7 +189,7 @@ onMounted(() => void radio.loadRadioChannels())
             <div class="hero-copy">
               <h2>今夜适合听的电台</h2>
               <p class="hero-lead">让音乐陪伴你的每一个此刻</p>
-              <p class="hero-sub">从氛围到电子，从城市到自然，总有一个声音懂你</p>
+              <p class="hero-sub">从音乐到乡音，从城市到岁月，总有一个声音懂你</p>
               <button type="button" class="hero-cta" @click.stop="playHero">
                 <AppIcon name="play" :size="13" :stroke-width="2.2" />
                 立即收听
@@ -231,7 +221,8 @@ onMounted(() => void radio.loadRadioChannels())
                 <div class="live-cover">
                   <CoverArt :cover="cover(channel, index)" />
                   <span class="live-flag">直播中</span>
-                  <span class="live-count">
+                  <!-- 国家广播没有公开在线人数：没有就整个不渲染，不显示 0 -->
+                  <span v-if="channel.listeners > 0" class="live-count">
                     <AppIcon name="volume" :size="12" />
                     {{ formatCount(channel.listeners) }}
                   </span>
@@ -249,7 +240,7 @@ onMounted(() => void radio.loadRadioChannels())
                   </button>
                 </div>
                 <h3 class="live-title">{{ channel.title }}</h3>
-                <p class="live-desc">{{ channel.description || 'SomaFM 公播频道' }}</p>
+                <p class="live-desc">{{ channel.description || '央广 CNR 直连频道' }}</p>
                 <div class="tag-row">
                   <span v-for="tag in channel.genres.slice(0, 3)" :key="tag">{{ tag }}</span>
                 </div>
@@ -301,7 +292,7 @@ onMounted(() => void radio.loadRadioChannels())
         <section>
           <SectionHeading
             size="sm"
-            title="今日节目单"
+            title="分时频道速览"
             :action="scheduleCount === 5 ? '更多' : '收起'"
             @action="toggleSchedule"
           />
@@ -337,47 +328,6 @@ onMounted(() => void radio.loadRadioChannels())
           >
             <img :src="weeklyBanner" alt="" />
           </article>
-        </section>
-
-        <section>
-          <SectionHeading
-            size="sm"
-            title="热门主播"
-            :action="hostCount === 3 ? '更多' : '收起'"
-            @action="toggleHosts"
-          />
-          <div class="host-list">
-            <div v-for="(host, index) in hosts" :key="host.name" class="host-row">
-              <span class="host-avatar">
-                <CoverArt
-                  :cover="
-                    host.avatar ? { kind: 'url', url: host.avatar } : photoCover(cycleCover(index))
-                  "
-                  size="tiny"
-                />
-              </span>
-              <span class="host-copy">
-                <strong>{{ host.name }}</strong>
-                <small
-                  >{{ host.channels.length }} 个频道 ·
-                  {{ formatCount(host.listeners) }} 人在听</small
-                >
-              </span>
-              <button
-                type="button"
-                class="host-follow"
-                :class="{ on: ui.followedHosts.value.includes(host.name) }"
-                @click="ui.toggleFollowHost(host.name)"
-              >
-                <AppIcon
-                  :name="ui.followedHosts.value.includes(host.name) ? 'check' : 'plus'"
-                  :size="9"
-                  :stroke-width="2.2"
-                />
-                {{ ui.followedHosts.value.includes(host.name) ? '已关注' : '关注' }}
-              </button>
-            </div>
-          </div>
         </section>
       </aside>
     </div>
@@ -512,8 +462,7 @@ onMounted(() => void radio.loadRadioChannels())
 /* 设计稿右栏的文字整体比上面的横幅向内缩 12px（横幅是满宽的），
    缩进放在容器上，行内元素才能跟着一起对齐 */
 .radio-side :deep(.section-heading),
-.radio-side .schedule,
-.radio-side .host-list {
+.radio-side .schedule {
   padding: 0 12px;
 }
 .block + .block {
@@ -930,74 +879,6 @@ onMounted(() => void radio.loadRadioChannels())
   width: 100%;
   height: 100%;
   object-fit: cover;
-}
-
-.host-list {
-  display: flex;
-  flex-direction: column;
-}
-.host-row {
-  display: grid;
-  /* 设计稿实测：头像 37px、行距 51.5px（用 min-height 固定节奏） */
-  grid-template-columns: 37px minmax(0, 1fr) auto;
-  column-gap: 11px;
-  align-items: center;
-  min-height: 51px;
-}
-.host-avatar .cover-art {
-  width: 37px;
-  height: 37px;
-  border-radius: 50%;
-}
-.host-copy {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-}
-.host-copy strong {
-  overflow: hidden;
-  color: var(--text-1);
-  font-size: 11.5px;
-  font-weight: 500;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.host-copy small {
-  margin-top: 1px;
-  overflow: hidden;
-  color: var(--text-3);
-  font-size: 9.5px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-/* 设计稿实测：纯白圆角按钮，粉色文字，没有实心粉底也没有粉边框 */
-.host-follow {
-  display: inline-flex;
-  gap: 3px;
-  align-items: center;
-  justify-content: center;
-  min-width: 40px;
-  height: 24px;
-  padding: 0 8px;
-  border: 1px solid var(--divider);
-  border-radius: var(--r-pill);
-  color: var(--brand);
-  background: var(--surface);
-  font-size: 9.5px;
-  white-space: nowrap;
-  transition:
-    color var(--dur-1) ease,
-    border-color var(--dur-1) ease,
-    background var(--dur-1) ease;
-}
-.host-follow:hover {
-  border-color: var(--brand);
-  background: var(--brand-soft);
-}
-.host-follow.on {
-  color: var(--text-2);
-  border-color: var(--divider);
-  background: var(--wash-2);
 }
 
 /* 设计稿的场景区固定 6 列；原先的 1280px 断点会掉成 4 列，而默认窗口正好落在这个区间 */

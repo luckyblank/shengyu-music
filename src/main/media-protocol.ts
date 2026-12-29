@@ -1,20 +1,22 @@
 import { protocol } from 'electron'
 import { createReadStream } from 'fs'
-import { stat } from 'fs/promises'
+import { readFile, stat } from 'fs/promises'
 import { Readable } from 'stream'
 import { extname, resolve, sep } from 'path'
 import { MEDIA_SCHEME, AUDIO_EXTENSIONS } from '../shared/ipc'
-import { AUDIUS_ID_PATTERN, audiusStreamEndpoint, resolveCoverUrl } from './audius'
+import { NETEASE_ID_PATTERN, resolveNeteaseCover, resolveNeteaseStream } from './netease'
 
 /**
  * shengyu-media:// 协议
  *
- * 渲染进程不允许直接读盘，本地音频与封面统一通过该协议流式获取。
+ * 渲染进程不允许直接读盘、也不允许直连第三方域名，本地音频与在线音源统一经该协议流式获取。
  * 关键点：
- *  - 手写 HTTP Range，`<audio>` 才能拖动进度（否则 seek 直接失败）；
- *  - 目录白名单 + 扩展名白名单，避免渲染层被注入后任意读文件；
- *  - 返回 CORS 头，配合 crossOrigin="anonymous"，
- *    保证 createMediaElementSource 不会因跨源污染而静音。
+ *  - 本地文件手写 HTTP Range，`<audio>` 才能拖动进度（否则 seek 直接失败）；
+ *  - 在线音频（网易云）由主进程解析 CDN 外链后转发，Range 原样透传；
+ *  - 电台（央广 CNR 的 HLS）在代理层**重写 m3u8**：段地址全部改写成协议内代理地址，
+ *    渲染层 hls.js 只跟 shengyu-media:// 打交道（上游无 CORS 头，直连会被拦）；
+ *  - 目录白名单 + 扩展名白名单 + 上游域名白名单，避免渲染层被注入后变成开放代理；
+ *  - 返回 CORS 头，保证 createMediaElementSource 不会因跨源污染而静音。
  */
 
 const IMAGE_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp']
@@ -121,19 +123,22 @@ function parseRange(header: string | null, size: number): { start: number; end: 
 }
 
 /**
- * 在线音源代理：shengyu-media://remote/?id=<audiusId>&kind=stream|cover
+ * 在线音源代理：shengyu-media://remote/?src=netease&id=<songId>&kind=stream|cover
  *
- * Audius 的流地址会跳到每个创作者节点各自的域名，写不出可信的 CSP 白名单，
- * 也拿不到稳定的 CORS 头。由主进程转发后，渲染层只看得到本地协议。
- * 这里只代理 Audius 这一个上游，且 id 需通过短哈希校验 —— 不是开放代理。
+ * 网易云的播放地址由主进程按 songId 解析（免费曲才返回 CDN 直链），既写不出可信的
+ * CSP 白名单，也拿不到稳定的 CORS 头。由主进程转发后，渲染层只看得到本地协议。
+ * 这里只代理网易云这一个上游，且 id 需通过数字 songId 校验 —— 不是开放代理。
  */
 async function handleRemoteMedia(url: URL, request: Request): Promise<Response> {
-  const id = url.searchParams.get('id') ?? ''
-  const kind = url.searchParams.get('kind') ?? ''
-  if (!AUDIUS_ID_PATTERN.test(id)) return new Response('forbidden', { status: 403 })
+  const src = url.searchParams.get('src') ?? ''
+  const songId = url.searchParams.get('id') ?? ''
+  const kind = url.searchParams.get('kind') ?? 'stream'
+  if (src !== 'netease' || !NETEASE_ID_PATTERN.test(songId)) {
+    return new Response('forbidden', { status: 403 })
+  }
 
   if (kind === 'cover') {
-    const target = await resolveCoverUrl(id)
+    const target = await resolveNeteaseCover(songId)
     if (!target) return new Response('cover not found', { status: 404 })
     const upstream = await fetch(target, { signal: AbortSignal.timeout(15000) })
     if (!upstream.ok) return new Response('upstream error', { status: 502 })
@@ -149,11 +154,14 @@ async function handleRemoteMedia(url: URL, request: Request): Promise<Response> 
 
   if (kind !== 'stream') return new Response('bad kind', { status: 400 })
 
+  const target = await resolveNeteaseStream(songId)
+  if (!target) return new Response('song unplayable', { status: 502 })
+
   // Range 原样转给上游，<audio> 才能拖动进度 —— 实测跟随跳转时 Range 会保留
   const range = request.headers.get('Range')
   const headers: Record<string, string> = range ? { Range: range } : {}
 
-  const upstream = await fetchStreamWithRetry(id, headers, request)
+  const upstream = await fetchStreamWithRetry('netease', target, headers, request)
   if (!upstream) return new Response('upstream unreachable', { status: 502 })
   if (!upstream.ok && upstream.status !== 206) {
     return new Response('upstream error', { status: 502 })
@@ -174,17 +182,92 @@ async function handleRemoteMedia(url: URL, request: Request): Promise<Response> 
   return new Response(upstream.body, { status: upstream.status, headers: responseHeaders })
 }
 
+/* ------------------------------ 电台 HLS 代理 ------------------------------ */
+
+/** 上游域名白名单：只有央广 CNR 的直播 CDN。 */
+const RADIO_HOST_SUFFIX = '.cnr.cn'
+
+const isRadioHost = (host: string): boolean => host.toLowerCase().endsWith(RADIO_HOST_SUFFIX)
+
+const toRadioProxyUrl = (target: string): string =>
+  `${MEDIA_SCHEME}://radio/?u=${Buffer.from(target, 'utf8').toString('base64url')}`
+
+/**
+ * 电台代理：shengyu-media://radio/?u=<base64url(上游地址)>
+ *
+ * HLS 由「播放列表 + 一堆媒体段」组成，两条路都从这过：
+ *  - m3u8：文本重写 —— 每个段地址（相对/绝对）都解析成绝对地址后重新编成代理地址，
+ *    hls.js 拿到的整张播放列表里没有任何第三方 URL；
+ *  - 媒体段（.ts 等）：二进制透传。
+ * 上游没有 CORS 头，代理层统一补 ACAO *，hls.js 才能从渲染层加载。
+ */
+async function handleRadioProxy(url: URL): Promise<Response> {
+  const token = url.searchParams.get('u') ?? ''
+  if (!token) return new Response('missing u', { status: 400 })
+  let target: URL
+  try {
+    target = new URL(Buffer.from(token, 'base64url').toString('utf8'))
+  } catch {
+    return new Response('bad target', { status: 400 })
+  }
+  if (target.protocol !== 'http:' && target.protocol !== 'https:') {
+    return new Response('bad protocol', { status: 400 })
+  }
+  if (!isRadioHost(target.hostname)) return new Response('forbidden', { status: 403 })
+
+  const upstream = await fetch(target, { signal: AbortSignal.timeout(15_000) }).catch(() => null)
+  if (!upstream || !upstream.ok) return new Response('upstream unreachable', { status: 502 })
+
+  const contentType = upstream.headers.get('content-type') ?? ''
+  const isPlaylist =
+    contentType.includes('mpegurl') || target.pathname.toLowerCase().endsWith('.m3u8')
+
+  if (!isPlaylist) {
+    return new Response(upstream.body, {
+      status: 200,
+      headers: {
+        'Content-Type': contentType || 'video/mp2t',
+        'Access-Control-Allow-Origin': '*',
+        'Cache-Control': 'no-cache'
+      }
+    })
+  }
+
+  // 播放列表重写：把每个段/子播放列表的地址都编回代理地址
+  const text = await upstream.text()
+  const rewritten = text
+    .split(/\r?\n/)
+    .map((line) => {
+      const trimmed = line.trim()
+      if (!trimmed || trimmed.startsWith('#')) return line
+      try {
+        return toRadioProxyUrl(new URL(trimmed, target).href)
+      } catch {
+        return line
+      }
+    })
+    .join('\n')
+  return new Response(rewritten, {
+    status: 200,
+    headers: {
+      'Content-Type': 'application/vnd.apple.mpegurl',
+      'Access-Control-Allow-Origin': '*',
+      'Cache-Control': 'no-cache'
+    }
+  })
+}
+
 /**
  * 取流，带「仅连接阶段」的超时与一次重试。
  *
  * 超时只覆盖到响应头返回为止：一旦头到手就清掉定时器，长曲目的响应体不会被拦腰截断。
- * 没有这道闸，指向失联节点的曲目会让 <audio> 无限期挂起（实测 Audius 的某个
- * 创作者节点连不上）。
+ * 没有这道闸，指向失联节点的曲目会让 <audio> 无限期挂起（实测上游 CDN 偶有失联）。
  *
- * 重试有意义是因为每次请求由发现节点重新选路，换一个节点往往就能通。
+ * 重试有意义是因为上游可能瞬时抖动：换个连接往往就能通。
  */
 async function fetchStreamWithRetry(
-  id: string,
+  label: string,
+  target: string,
   headers: Record<string, string>,
   request: Request
 ): Promise<Response | null> {
@@ -195,14 +278,14 @@ async function fetchStreamWithRetry(
     const onRequestAbort = (): void => controller.abort()
     request.signal?.addEventListener('abort', onRequestAbort)
     try {
-      return await fetch(audiusStreamEndpoint(id), {
+      return await fetch(target, {
         headers,
         redirect: 'follow',
         signal: controller.signal
       })
     } catch (error) {
       if (attempt === 1) {
-        console.error(`[media] 在线曲目取流失败 id=${id}`, error)
+        console.error(`[media] 在线曲目取流失败 source=${label}`, error)
         return null
       }
     } finally {
@@ -219,6 +302,7 @@ export function handleMediaProtocol(): void {
     try {
       const url = new URL(request.url)
       if (url.hostname === 'remote') return await handleRemoteMedia(url, request)
+      if (url.hostname === 'radio') return await handleRadioProxy(url)
       const token = url.searchParams.get('src')
       if (!token) return new Response('missing src', { status: 400 })
       filePath = Buffer.from(token, 'base64url').toString('utf8')
@@ -261,4 +345,41 @@ export function handleMediaProtocol(): void {
 function toWebStream(filePath: string, start?: number, end?: number): ReadableStream {
   const stream = createReadStream(filePath, start === undefined ? undefined : { start, end })
   return Readable.toWeb(stream) as ReadableStream
+}
+
+/**
+ * 把图片文件读成 dataURL，供歌词海报把封面画进 canvas 后仍能导出 PNG。
+ *
+ * file:// 封面画上 canvas 会污染画布（toDataURL 直接抛 SecurityError），
+ * 所以打包内置的封面必须经主进程转成 dataURL。trusted=true 跳过目录白名单
+ * （仅用于应用包内资源），扩展名与大小限制仍然生效。
+ */
+export async function localImageDataUrl(filePath: string, trusted = false): Promise<string | null> {
+  const ext = extname(filePath).toLowerCase()
+  if (!IMAGE_EXTENSIONS.includes(ext)) return null
+  if (!trusted && !isAllowed(filePath)) return null
+  try {
+    const info = await stat(filePath)
+    if (!info.isFile() || info.size > 8 * 1024 * 1024) return null
+    const buffer = await readFile(filePath)
+    return `data:${MIME[ext] ?? 'image/jpeg'};base64,${buffer.toString('base64')}`
+  } catch {
+    return null
+  }
+}
+
+/** 在线封面代理成 dataURL（歌词海报用）。失败返回 null，调用方回落到无封面版式。 */
+export async function remoteCoverDataUrl(id: string): Promise<string | null> {
+  if (!NETEASE_ID_PATTERN.test(id)) return null
+  try {
+    const target = await resolveNeteaseCover(id)
+    if (!target) return null
+    const upstream = await fetch(target, { signal: AbortSignal.timeout(15000) })
+    if (!upstream.ok) return null
+    const buffer = Buffer.from(await upstream.arrayBuffer())
+    if (!buffer.length || buffer.length > 8 * 1024 * 1024) return null
+    return `data:${upstream.headers.get('content-type') ?? 'image/jpeg'};base64,${buffer.toString('base64')}`
+  } catch {
+    return null
+  }
 }

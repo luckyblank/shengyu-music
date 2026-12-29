@@ -1,5 +1,5 @@
 import { computed, ref, watch } from 'vue'
-import { CHART_GENRES, CHART_PERIODS, type ChartResult } from '@shared/ipc'
+import { NETEASE_CHARTS, type ChartResult } from '@shared/ipc'
 import {
   commitChartSnapshot,
   importOnlineTracks,
@@ -11,17 +11,15 @@ import { currentId } from './player'
 import * as ui from './ui'
 
 /**
- * 在线榜单 store：按流派与周期拉取 Audius 官方 trending 榜单，并把曲目导入曲库。
+ * 在线榜单 store：按网易云官方榜单（NETEASE_CHARTS）拉取曲目并导入曲库。
  *
- * 取数在主进程完成（渲染层 CSP 不放行 connect-src），音频与封面也都由主进程代理，
- * 这里只负责缓存与视图状态。曲目是完整歌曲，不是试听片段。
+ * 取数在主进程完成（渲染层 CSP 不放行 connect-src），音频由主进程解析外链后代理，
+ * 这里只负责缓存与视图状态。榜单只收**免费可播**的曲目（VIP 曲目在主进程就被过滤）。
  */
 
-export const chartGenres = CHART_GENRES
-export const chartPeriods = CHART_PERIODS
+export const chartList = NETEASE_CHARTS
 
-export const activeGenre = ref<string>(CHART_GENRES[0].key)
-export const activePeriod = ref<string>(CHART_PERIODS[0].key)
+export const activeChart = ref<string>(NETEASE_CHARTS[0].key)
 
 const charts = ref<Record<string, ChartResult>>({})
 /**
@@ -33,18 +31,18 @@ const trendBase = ref<Record<string, Record<string, number> | null>>({})
 export const chartLoading = ref(false)
 export const chartError = ref<string | null>(null)
 
-const cacheKey = computed(() => `${activeGenre.value}|${activePeriod.value}`)
+const cacheKey = computed(() => activeChart.value)
 
 export const currentChart = computed<ChartResult | null>(() => charts.value[cacheKey.value] ?? null)
 
-/** 拉取当前流派 + 周期的榜单；已有缓存且非强制刷新时直接复用。 */
+/** 拉取当前榜单；已有缓存且非强制刷新时直接复用。 */
 export async function loadChart(force = false): Promise<void> {
   const key = cacheKey.value
   if (!force && charts.value[key]) return
   chartLoading.value = true
   chartError.value = null
   try {
-    const result = await window.shengyu.fetchChart(activeGenre.value, activePeriod.value)
+    const result = await window.shengyu.fetchChart(activeChart.value)
     charts.value = { ...charts.value, [key]: result }
     // 先取出上一次的名次快照（写入今天之前），再据此算真实升降
     const previous = commitChartSnapshot(
@@ -54,7 +52,7 @@ export async function loadChart(force = false): Promise<void> {
     trendBase.value = { ...trendBase.value, [key]: previous }
     // 与 [engine] RMS 同风格的埋点：只有这里能看出取数是否真的成功、过滤掉了几首
     console.log(
-      `[online] 榜单 ${key} 加载完成：${result.tracks.length} 首，跳过 ${result.skipped}` +
+      `[online] 榜单 ${key} 加载完成：${result.tracks.length} 首，过滤 ${result.skipped}` +
         `，趋势基准 ${previous ? '有' : '无（首次加载，全部标 NEW）'}`
     )
   } catch (error) {
@@ -98,13 +96,8 @@ export const chartTrends = computed<Record<string, { kind: TrendKind; delta: num
 /** 当天是否已有可对比的历史快照；没有时趋势列会整体标注说明。 */
 export const hasTrendBase = computed(() => Boolean(trendBase.value[cacheKey.value]))
 
-export function selectGenre(key: string): void {
-  activeGenre.value = key
-  void loadChart()
-}
-
-export function selectPeriod(key: string): void {
-  activePeriod.value = key
+export function selectChart(key: string): void {
+  activeChart.value = key
   void loadChart()
 }
 
@@ -133,10 +126,10 @@ watch(
 
 /**
  * 真正播放过的在线曲目自动落库。
- * 不这样做的话，切到别的流派后榜首那首会从曲库里消失，正在播放的播放条随即空白。
+ * 不这样做的话，切到别的榜单后榜首那首会从曲库里消失，正在播放的播放条随即空白。
  */
 watch(currentId, (id) => {
-  if (!id?.startsWith('audius-')) return
+  if (!id?.startsWith('netease-')) return
   if (onlineTracks.value.some((track) => track.id === id)) return
   const meta = Object.values(charts.value)
     .flatMap((chart) => chart.tracks)

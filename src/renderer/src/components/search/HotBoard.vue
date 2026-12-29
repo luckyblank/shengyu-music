@@ -47,8 +47,8 @@ const boardTracks = computed(() => hotBoard.value.map((item) => item.track))
           @click="openResultsWith(item.keyword)"
         >
           <span class="word-text">{{ item.keyword }}</span>
-          <span v-if="item.boom" class="tag boom" title="本榜播放量前二">爆</span>
-          <span v-if="item.track.playCount" class="heat">{{
+          <span v-if="item.boom" class="tag boom" title="本榜热度前二">爆</span>
+          <span v-if="item.track.playCount" class="heat" :title="`热度 ${item.track.playCount}`">{{
             formatPlays(item.track.playCount)
           }}</span>
         </button>

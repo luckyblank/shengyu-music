@@ -1,5 +1,4 @@
 import { computed, ref } from 'vue'
-import { CHART_GENRES } from '@shared/ipc'
 import {
   allTracks,
   likedIds,
@@ -28,10 +27,26 @@ import type { AppPage, CoverSpec, Playlist, Track, TrackOrigin } from '../types/
 
 /* ------------------------------- 关键词匹配 ------------------------------- */
 
-/** 流派 key → 中文名（与榜单同一份表，避免两处不一致）。 */
-const GENRE_LABELS = new Map<string, string>(
-  CHART_GENRES.map((item) => [item.genre, item.label] as const)
-)
+/**
+ * 流派 key → 中文名。
+ * 在线源迁到网易云后，榜单曲目不再带流派字段；这份表保留下来是为了让
+ * 历史听歌画像里累积的流派 key（以及可能携带流派的自建数据）仍能翻译成人话。
+ */
+const LEGACY_GENRE_LABELS: Record<string, string> = {
+  Pop: '流行',
+  Electronic: '电子',
+  'Hip-Hop/Rap': '嘻哈',
+  Rock: '摇滚',
+  'R&B/Soul': 'R&B',
+  Ambient: '氛围',
+  House: '浩室',
+  Jazz: '爵士',
+  Indie: '独立',
+  'Lo-Fi': '轻音乐',
+  Acoustic: '原声民谣',
+  Classical: '古典',
+  Soundtrack: '电影原声'
+}
 
 /**
  * 流派 → 情绪词。
@@ -53,18 +68,11 @@ const GENRE_MOODS: Record<string, string> = {
   'Lo-Fi': '轻音乐',
   Acoustic: '原声民谣',
   Classical: '古典时刻',
-  Soundtrack: '电影原声',
-  Techno: '地下电子',
-  Trance: '迷幻节拍',
-  'Drum & Bass': '疾速低音',
-  'Deep House': '深夜浩室',
-  Experimental: '实验声响',
-  Dancehall: '舞池律动',
-  Latin: '拉丁热浪'
+  Soundtrack: '电影原声'
 }
 
 /** 流派的中文名；不在表里的流派回落成原名。 */
-export const genreLabel = (genre: string): string => GENRE_LABELS.get(genre) ?? genre
+export const genreLabel = (genre: string): string => LEGACY_GENRE_LABELS[genre] ?? genre
 
 /** 流派的情绪词；不在表里的回落成中文名。 */
 export const genreMood = (genre: string): string => GENRE_MOODS[genre] ?? genreLabel(genre)
@@ -142,7 +150,7 @@ export interface HotBoardItem {
   keyword: string
   track: Track
   heat: number
-  /** 榜单内播放量最高的前两名，界面上给「爆」徽标 */
+  /** 榜单内热度最高的前两名，界面上给「爆」徽标 */
   boom: boolean
   /** 真实升降；没有历史基准时为 null，不伪造 NEW */
   trend: { kind: 'up' | 'down' | 'same' | 'new' | 'unknown'; delta: number } | null
@@ -159,7 +167,7 @@ export const hotBoard = computed<HotBoardItem[]>(() => {
   if (!chart) return []
   const trends = chartTrends.value
   const top = [...chart.tracks].sort((a, b) => a.rank - b.rank).slice(0, HOT_BOARD_LIMIT)
-  // 「爆」只表示「这一屏里播放量最高」，取前两名 —— 界面上用 title 说明来路
+  // 「爆」只表示「这一屏里热度最高」，取前两名 —— 界面上用 title 说明来路
   const boomIds = new Set(
     [...top]
       .sort((a, b) => (b.playCount ?? 0) - (a.playCount ?? 0))
@@ -582,7 +590,7 @@ export const hasTasteProfile = computed(
 /**
  * 可能喜欢：对全库按真实偏好打分后取前几首。
  *
- * 排序必须确定：等分时按播放量、再按 id 兜底，否则每次重算顺序都在抖，
+ * 排序必须确定：等分时按热度、再按 id 兜底，否则每次重算顺序都在抖，
  * 用户刚看到第四首、下一秒它跳到第一行。
  */
 export const recommendedTracks = computed<Track[]>(() => {

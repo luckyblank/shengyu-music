@@ -20,7 +20,7 @@ const {
   repeatMode,
   queue
 } = playerStore
-const { equalizerOpen, queueOpen, lyricsOpen } = uiStore
+const { equalizerOpen, queueOpen, lyricsOpen, privateSession, togglePrivateSession } = uiStore
 
 const seeking = ref<number | null>(null)
 const liked = computed(() => likedIds.value)
@@ -96,6 +96,14 @@ const enterMini = (): void => {
       <div class="transport-buttons">
         <button
           class="icon-button transport-secondary"
+          aria-label="手气不错"
+          title="手气不错 · 随机来一首久违的歌"
+          @click="playerStore.playLucky()"
+        >
+          <AppIcon name="dice" :size="16" />
+        </button>
+        <button
+          class="icon-button transport-secondary"
           :class="{ active: shuffled }"
           :aria-label="shuffled ? '关闭随机播放' : '随机播放'"
           @click="playerStore.toggleShuffle()"
@@ -164,6 +172,15 @@ const enterMini = (): void => {
       <div class="mini-spectrum" aria-hidden="true">
         <Visualizer :bars="26" :bar-width="2" :gap="3" :smoothing="0.5" />
       </div>
+      <button
+        class="icon-button subtle private-toggle"
+        :class="{ active: privateSession }"
+        :aria-label="privateSession ? '关闭私密收听' : '开启私密收听'"
+        :title="privateSession ? '私密收听中：暂停记录收听历史' : '私密收听'"
+        @click="togglePrivateSession()"
+      >
+        <AppIcon name="eye-off" :size="17" />
+      </button>
       <button
         class="icon-button subtle"
         :aria-label="muted ? '取消静音' : '静音'"

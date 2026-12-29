@@ -86,6 +86,24 @@ defineProps<{ name: string; size?: number; strokeWidth?: number }>()
       <path d="M12 3v4M12 17v4M3 12h4M17 12h4" />
       <circle cx="12" cy="12" r="4" />
     </template>
+    <template v-else-if="name === 'dice'">
+      <rect x="4" y="4" width="16" height="16" rx="3.5" />
+      <circle cx="9" cy="9" r="1.15" fill="currentColor" stroke="none" />
+      <circle cx="15" cy="9" r="1.15" fill="currentColor" stroke="none" />
+      <circle cx="12" cy="12" r="1.15" fill="currentColor" stroke="none" />
+      <circle cx="9" cy="15" r="1.15" fill="currentColor" stroke="none" />
+      <circle cx="15" cy="15" r="1.15" fill="currentColor" stroke="none" />
+    </template>
+    <template v-else-if="name === 'rewind'">
+      <path d="M4.6 8.6A8.5 8.5 0 1 1 3.5 13" />
+      <path d="M4 4v4.6h4.6" />
+      <path d="M12 8.5V12l2.4 2.4" />
+    </template>
+    <template v-else-if="name === 'image'">
+      <rect x="3" y="4" width="18" height="16" rx="2.5" />
+      <circle cx="8.6" cy="9.4" r="1.5" />
+      <path d="m5 18.5 4.8-4.8 2.8 2.8 3.2-3.2 3.2 3.2" />
+    </template>
     <template v-else-if="name === 'plus'"><path d="M12 5v14M5 12h14" /></template>
     <template v-else-if="name === 'arrow'"><path d="M5 12h14M14 7l5 5-5 5" /></template>
     <template v-else-if="name === 'close'"><path d="m6 6 12 12M18 6 6 18" /></template>
@@ -222,6 +240,13 @@ defineProps<{ name: string; size?: number; strokeWidth?: number }>()
     <template v-else-if="name === 'quote'">
       <path d="M11 6.6C8.4 7.8 7 10 7 12.8V17h4.4v-4.4H8.9c0-1.9.9-3.3 2.6-4.2z" />
       <path d="M19.4 6.6C16.8 7.8 15.4 10 15.4 12.8V17H19.8v-4.4h-2.5c0-1.9.9-3.3 2.6-4.2z" />
+    </template>
+    <template v-else-if="name === 'eye-off'">
+      <path d="m4 4 16 16" />
+      <path
+        d="M10.3 5.2A9.6 9.6 0 0 1 12 5c5 0 9 4.5 10 7-.3.9-1.1 2.2-2.3 3.5M6.4 6.5C4.2 8 2.6 10.2 2 12c1 2.5 5 7 10 7 1.6 0 3.1-.4 4.4-1.1"
+      />
+      <path d="M9.9 9.9a3 3 0 0 0 4.2 4.2" />
     </template>
     <!-- 兜底：图标名写错时给出可见提示，而不是静默渲染一个空 SVG -->
     <template v-else>
