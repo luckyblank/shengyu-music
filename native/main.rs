@@ -47,6 +47,7 @@ struct Player {
     requested_capture: bool,
     capture_fullscreen: bool,
     capture_browse: bool,
+    capture_progress: bool,
     closing: bool,
 }
 fn main() -> eframe::Result<()> {
@@ -112,7 +113,7 @@ fn main() -> eframe::Result<()> {
                         Page::Home
                     }
                     "report" => Page::Report,
-                    "now" | "browse" | "fullscreen" => Page::Now,
+                    "now" | "browse" | "fullscreen" | "progress" => Page::Now,
                     "sleeve" => {
                         app.discovery.sleeve_mode = true;
                         Page::Now
@@ -203,6 +204,7 @@ fn main() -> eframe::Result<()> {
                 requested_capture: false,
                 capture_fullscreen: scene == "fullscreen",
                 capture_browse: scene == "browse",
+                capture_progress: scene == "progress",
                 closing: false,
             }))
         }),
@@ -311,7 +313,7 @@ impl Player {
     }
 }
 impl eframe::App for Player {
-    fn raw_input_hook(&mut self, _ctx: &Context, input: &mut RawInput) {
+    fn raw_input_hook(&mut self, ctx: &Context, input: &mut RawInput) {
         if self.capture.is_none() {
             return;
         }
@@ -327,6 +329,14 @@ impl eframe::App for Player {
                 delta: vec2(0., -135.),
                 modifiers: Modifiers::NONE,
             });
+        }
+        if self.capture_progress && self.frames >= 4 {
+            let screen = ctx.screen_rect();
+            let progress = self.app.position() / self.app.current().duration.max(1.);
+            input.events.push(Event::PointerMoved(pos2(
+                screen.width() * progress,
+                screen.bottom() - views::PLAYER_HEIGHT,
+            )));
         }
     }
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
@@ -520,8 +530,9 @@ fn draw_window(ctx: &Context, app: &mut Music, art: &Art, compact: bool) -> (boo
                 .constrain(false)
                 .fade_in(false)
                 .sense(Sense::hover());
+            let area_layer = area.layer();
             ctx.set_transform_layer(
-                area.layer(),
+                area_layer,
                 emath::TSTransform::from_translation(canvas.min.to_vec2()),
             );
             area.show(ctx, |ui| {
@@ -532,9 +543,28 @@ fn draw_window(ctx: &Context, app: &mut Music, art: &Art, compact: bool) -> (boo
                 if compact {
                     screen.mini(&mut mini)
                 } else {
-                    screen.draw(&mut mini, &mut hide)
+                    screen.draw(&mut hide)
                 }
             });
+            if !compact {
+                // The page canvas can be narrower than the window. Give the
+                // transport its own layer so the seek target reaches both edges.
+                let size = vec2(view.width(), views::PLAYER_HEIGHT + views::SEEK_MARGIN);
+                let bar = Area::new(Id::new("transport"))
+                    .order(Order::Middle)
+                    .fixed_pos(pos2(view.left(), view.bottom() - size.y))
+                    .default_size(size)
+                    .constrain(false)
+                    .fade_in(false)
+                    .sense(Sense::hover());
+                ctx.set_sublayer(area_layer, bar.layer());
+                bar.show(ctx, |ui| {
+                    ui.set_max_size(size);
+                    ui.set_min_size(size);
+                    ui.set_clip_rect(view);
+                    views::View { ui, app, art, p }.player(&mut mini);
+                });
+            }
         });
     if p.light != app.s.light {
         ctx.request_discard("refresh the player and any open popups in the new theme");

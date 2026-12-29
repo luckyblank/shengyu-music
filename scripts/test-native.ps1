@@ -98,7 +98,7 @@ function Invoke-ShengyuScreen([string]$Screen, [switch]$ImportAudio) {
             # relative positions so the same checks work in F11 and at high DPI.
             $light = $Screen.StartsWith('light')
             $mode = $Screen -replace '^light',''
-            if ($mode -in @('now','fullscreen','sleeve','browse','mv')) {
+            if ($mode -in @('now','fullscreen','sleeve','browse','progress','mv')) {
                 foreach ($point in @(@(0.12, 0.15),@(0.83, 0.982))) {
                     $pixel = $frame.GetPixel([int]($frame.Width * $point[0]),[int]($frame.Height * $point[1]))
                     if (($light -and $pixel.GetBrightness() -lt 0.68) -or
@@ -302,10 +302,10 @@ try {
     if (!(Test-FixtureSaved $profileRoot)) { throw 'Unicode audio and sidecar import failed' }
     $screens = @('home','now')
     if ($AllScreens) {
-        $screens += @('fullscreen','sleeve','mini','browse','douyin','daily','dailysongs','stories','latest','report','radio','settings','charts',
+        $screens += @('fullscreen','sleeve','mini','browse','progress','douyin','daily','dailysongs','stories','latest','report','radio','settings','charts',
             'time','favorites','search','searchbox','versions','lyrics','queue','menu','poster',
             'eq','mv','artist','album','new','metadata','light','lightnow','lightfullscreen','lightsleeve',
-            'lightmini','lightbrowse','lightversions','lightlyrics','lightqueue','lightmenu','lightposter',
+            'lightmini','lightbrowse','lightprogress','lightversions','lightlyrics','lightqueue','lightmenu','lightposter',
             'lighteq','lightmv','lightsearchbox','lightnew','lightmetadata','lightsettings')
     }
     foreach ($screen in $screens) { Invoke-ShengyuScreen $screen }

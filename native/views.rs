@@ -8,6 +8,8 @@ pub struct View<'a> {
     pub p: Palette,
 }
 pub(crate) const DOUYIN_LIST: usize = usize::MAX - 100;
+pub(super) const PLAYER_HEIGHT: f32 = 88.;
+pub(super) const SEEK_MARGIN: f32 = 10.;
 pub(crate) fn key(i: usize) -> String {
     format!("editor-{i}")
 }
@@ -66,20 +68,25 @@ pub(super) fn window_grip(ui: &Ui, r: Rect, title: bool) {
         .id()
         .with(("window-grip", r.min.x.to_bits(), r.min.y.to_bits()));
     let grip = ui.interact(r, id, Sense::click_and_drag());
-    if grip.drag_started_by(PointerButton::Primary) {
-        ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag)
-    }
-    if title && grip.double_clicked() {
-        toggle_maximized(ui)
-    }
-    let cursor = if grip.dragged() {
-        CursorIcon::Grabbing
-    } else {
-        CursorIcon::Grab
-    };
-    let grip = grip.on_hover_cursor(cursor);
-    if title {
-        grip.on_hover_text("拖动移动窗口，双击最大化或还原");
+    let drag = grip.drag_started_by(PointerButton::Primary);
+    let maximize = title && grip.double_clicked_by(PointerButton::Primary);
+    if drag || maximize {
+        // egui may snap a press just outside a widget to its nearest edge.
+        // Check the original press in layer coordinates, even after movement.
+        let bounds = ui
+            .ctx()
+            .layer_transform_to_global(ui.layer_id())
+            .map_or(r, |t| t * r);
+        let start = ui
+            .input(|i| i.pointer.press_origin())
+            .or_else(|| ui.input(|i| i.pointer.interact_pos()));
+        if start.is_some_and(|pos| bounds.contains(pos)) {
+            if drag {
+                ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag)
+            } else {
+                toggle_maximized(ui)
+            }
+        }
     }
 }
 
@@ -105,7 +112,7 @@ pub(super) fn window_buttons(ui: &Ui, art: &Art, y: f32, col: Color32) {
 }
 
 impl View<'_> {
-    pub fn draw(&mut self, mini: &mut bool, hide: &mut bool) {
+    pub fn draw(&mut self, hide: &mut bool) {
         let p = self.p;
         match self.app.page {
             Page::Mv => {
@@ -126,19 +133,7 @@ impl View<'_> {
                 let height = bounds.height();
                 let dx = (width - 1440.) * 0.5;
                 let dy = (height - 960.) * 0.5;
-                window_grip(ui, area(660., 0., width - 811., 82.), true);
-                // Keep scene tabs, actions, lyric links and transport outside the drag surface.
-                for r in [
-                    area(0., 82., width, 504. + dy),
-                    area(0., 586. + dy, 823. + dx, 55.),
-                    area(999. + dx, 586. + dy, width - 999. - dx, 55.),
-                    area(0., 641. + dy, width, 112.),
-                    area(0., 753. + dy, 207. + dx, 119. + dy),
-                    area(1233. + dx, 753. + dy, 207. + dx, 119. + dy),
-                    area(207. + dx, 834. + dy, 1026., 38. + dy),
-                ] {
-                    window_grip(ui, r, false)
-                }
+                window_grip(ui, area(660., 17., width - 811., 53.), true);
                 for (i, title) in effects::SCENES.iter().enumerate() {
                     let active = scene == i;
                     if pill(
@@ -191,15 +186,13 @@ impl View<'_> {
                     self.app.target = id;
                     self.app.show(Panel::Menu)
                 }
-                crate::now_playing::fullscreen_button(ui, pos2(width - 103., 47.), p);
+                crate::now_playing::fullscreen_button(ui, self.art, pos2(width - 103., 47.), p);
                 if self
                     .art
                     .ib(ui, "close", (width - 50., 47.), 24., p.ink, "返回")
                 {
                     self.app.back()
                 }
-                self.player(mini);
-                return;
             }
             Page::Now => self.now(),
             _ => {
@@ -242,7 +235,6 @@ impl View<'_> {
                 self.header(hide);
             }
         }
-        self.player(mini);
     }
     fn sidebar(&mut self) {
         let ui = &*self.ui;
@@ -511,17 +503,24 @@ impl View<'_> {
         }
         window_buttons(ui, art, 38., col);
     }
-    fn player(&mut self, mini: &mut bool) {
+    pub(super) fn player(&mut self, mini: &mut bool) {
         let ui = &*self.ui;
         let p = self.p;
         let art = self.art;
-        let w = ui.max_rect().width();
+        let screen = ui.ctx().screen_rect();
+        let w = screen.width();
         let right = w - 1440.;
         let center = right / 2.;
-        let bottom = ui.max_rect().height() - 960.;
-        rect(ui, area(0., 872. + bottom, w, 88.), 0, p.panel);
-        line(ui, 0., 872. + bottom, w, p.line);
+        let bottom = screen.bottom() - 960.;
+        let top = screen.bottom() - PLAYER_HEIGHT;
+        rect(ui, area(0., top, w, PLAYER_HEIGHT), 0, p.panel);
         let t = self.app.current().clone();
+        let live = t.id.starts_with("cnr-");
+        if live || !t.duration.is_finite() || t.duration <= 0. {
+            line(ui, 0., top, w, p.line);
+        } else if let Some(seconds) = seek_bar(ui, self.app, p, &t, top) {
+            self.app.seek(seconds);
+        }
         art.record(
             ui,
             art.texture(&t),
@@ -546,7 +545,7 @@ impl View<'_> {
             FontId::proportional(13.),
             p.faint,
         );
-        let song = hit(ui, area(20., 878. + bottom, 265., 76.));
+        let song = hit(ui, area(20., top + 11., 265., 66.));
         let song = if long_title || long_artist {
             song.on_hover_text(format!("{}\n{}", t.title, t.artist))
         } else {
@@ -618,11 +617,12 @@ impl View<'_> {
             }
         }
         let mode = self.app.s.mode;
+        let controls_y = top + if live { 34. } else { PLAYER_HEIGHT * 0.5 };
         let modes = ["顺序播放", "列表循环", "单曲循环", "随机播放"];
         if art.ib(
             ui,
             ["arrow", "repeat", "repeat-one", "shuffle"][mode],
-            (605. + center, 906. + bottom),
+            (605. + center, controls_y),
             20.,
             p.grey,
             modes[mode],
@@ -631,12 +631,12 @@ impl View<'_> {
             self.app.notify(modes[self.app.s.mode]);
             self.app.reset_queue()
         }
-        self.transport(720. + center, 906. + bottom);
+        self.transport(720. + center, controls_y);
         let ui = &*self.ui;
         if art.ib(
             ui,
             "equalizer",
-            (835. + center, 906. + bottom),
+            (835. + center, controls_y),
             19.,
             if self.app.page == Page::Mv {
                 ACC
@@ -651,7 +651,7 @@ impl View<'_> {
                 self.app.go(Page::Mv)
             }
         }
-        if t.id.starts_with("cnr-") {
+        if live {
             middle(
                 ui,
                 area(520. + center, 931. + bottom, 400., 17.),
@@ -663,21 +663,6 @@ impl View<'_> {
                 12.,
                 ACC,
             )
-        } else {
-            let pos = self.app.position();
-            let d = t.duration.max(1.);
-            label(
-                ui,
-                465. + center,
-                939. + bottom,
-                timestamp(pos),
-                12.,
-                p.faint,
-            );
-            label(ui, 940. + center, 939. + bottom, timestamp(d), 12., p.faint);
-            if let Some(v) = slider(ui, 510. + center, 939. + bottom, 412., pos / d, p.line, ACC) {
-                self.app.seek(v * d)
-            }
         }
         if art.ib(
             ui,
@@ -856,6 +841,78 @@ impl View<'_> {
         }
     }
 }
+/// An edge-to-edge timeline. Preview with the pointer, then seek exactly once
+/// on release. A new track gets a new interaction id, cancelling a stale drag.
+fn seek_bar(ui: &Ui, app: &Music, p: Palette, t: &crate::library::Track, top: f32) -> Option<f32> {
+    let w = ui.ctx().screen_rect().width();
+    let hit_area = area(0., top - SEEK_MARGIN, w, SEEK_MARGIN * 2.);
+    let id = ui.id().with(("song-timeline", &t.id));
+    let mut pointer = None;
+    let mut commit = false;
+    let mut pressed = false;
+    if app.panel == Panel::None && app.playback.loading().is_none() {
+        let response = ui
+            .interact(hit_area, id, Sense::click_and_drag())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        pressed =
+            response.is_pointer_button_down_on() || response.dragged_by(PointerButton::Primary);
+        commit = response.clicked_by(PointerButton::Primary)
+            || response.drag_stopped_by(PointerButton::Primary);
+        if response.hovered() || pressed || commit {
+            pointer = ui
+                .input(|i| i.pointer.latest_pos())
+                .map(|pos| pos.x.clamp(0., w));
+        }
+    }
+    let painter = ui.painter();
+    let current = (app.position() / t.duration).clamp(0., 1.) * w;
+    let expansion = ui
+        .ctx()
+        .animate_bool_with_time(id.with("hover"), pointer.is_some(), 0.10);
+    let height = lerp(3.0..=8.0, expansion);
+    let track = area(0., top - height * 0.5, w, height);
+    let base = if p.light {
+        rgb(0xe5e7ea)
+    } else {
+        rgb(0x3c4047)
+    };
+    painter.rect_filled(track, 0, base);
+    let played = pointer.filter(|_| pressed || commit).unwrap_or(current);
+    if played > 0. {
+        painter.rect_filled(area(0., track.top(), played, height), 0, ACC);
+    }
+    let x = pointer?;
+    let seconds = (x / w) * t.duration;
+    let shadow = epaint::Shadow {
+        offset: [0, 2],
+        blur: 8,
+        spread: 0,
+        color: Color32::from_black_alpha(if p.light { 32 } else { 78 }),
+    };
+    let handle = Rect::from_center_size(pos2(played.clamp(8., w - 8.), top), Vec2::splat(16.));
+    painter.add(shadow.as_shape(handle, 8));
+    painter.circle_filled(handle.center(), 8., WHITE);
+    painter.circle_stroke(
+        handle.center(),
+        8.,
+        Stroke::new(1f32, Color32::from_black_alpha(22)),
+    );
+
+    let text = format!("{} / {}", timestamp(seconds), timestamp(t.duration));
+    let job = painter.layout_no_wrap(
+        text,
+        FontId::new(13., FontFamily::Name("bold".into())),
+        p.ink,
+    );
+    let width = (job.size().x + 28.).max(110.);
+    let left = (x - width * 0.5).clamp(8., w - width - 8.);
+    let bubble = area(left, top - 46., width, 30.);
+    painter.add(shadow.as_shape(bubble, 15));
+    painter.rect_filled(bubble, 15, p.dialog());
+    painter.galley(bubble.center() - job.size() * 0.5, job, p.ink);
+    commit.then_some(seconds)
+}
+
 fn slider(
     ui: &Ui,
     x: f32,

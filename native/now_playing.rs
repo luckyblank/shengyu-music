@@ -8,36 +8,46 @@ use crate::{
 };
 use eframe::egui::*;
 
-pub(super) fn fullscreen_button(ui: &Ui, center: Pos2, palette: Palette) {
+pub(super) fn fullscreen_button(ui: &Ui, art: &Art, center: Pos2, palette: Palette) {
     let exit = fullscreen(ui.ctx());
-    let r = Rect::from_center_size(center, vec2(40., 40.));
+    // Keep the exit target at 40 logical pixels, independent of the scene zoom.
+    let scale = if exit {
+        ui.ctx().zoom_factor().recip()
+    } else {
+        1.
+    };
+    let r = Rect::from_center_size(center, Vec2::splat(40. * scale));
     let response = hit(ui, r);
     let p = ui.painter();
     if exit || response.hovered() {
         p.rect_filled(
             r,
-            10,
-            palette.wash(if response.hovered() { 0.13 } else { 0.06 }),
+            8. * scale,
+            palette.wash(if response.hovered() { 0.12 } else { 0.04 }),
         );
         p.rect_stroke(
             r,
-            10,
-            Stroke::new(1f32, palette.wash(0.15)),
+            8. * scale,
+            Stroke::new(scale, palette.wash(0.11)),
             StrokeKind::Inside,
         );
     }
-    // Four open corners, reversed in full screen.
-    for x in [-1., 1.] {
-        for y in [-1., 1.] {
-            let v = if exit { 2.5 } else { 8. };
-            let d = if exit { 5.5 } else { -5.5 };
-            let c = center + vec2(v * x, v * y);
-            p.add(Shape::line(
-                vec![c + vec2(d * x, 0.), c, c + vec2(0., d * y)],
-                Stroke::new(1.6f32, palette.grey),
-            ));
-        }
-    }
+    art.icon(
+        ui,
+        if exit {
+            "exit-fullscreen"
+        } else {
+            "fullscreen"
+        },
+        center.x,
+        center.y,
+        24. * scale,
+        if exit || response.hovered() {
+            palette.ink
+        } else {
+            palette.grey
+        },
+    );
     if response
         .on_hover_text(if exit {
             "退出全屏 (Esc / F11)"
@@ -50,7 +60,7 @@ pub(super) fn fullscreen_button(ui: &Ui, center: Pos2, palette: Palette) {
     }
 }
 
-// Include the space beside the text in the scrollable region, clear of window grips.
+// Include the space beside the text in the scrollable region.
 const LYRIC_MARGIN: f32 = 27.;
 
 #[derive(Clone, Copy)]
@@ -135,29 +145,19 @@ impl Scene {
         let w = self.surface.width();
         let p = self.palette;
         if fullscreen(ui.ctx()) {
-            fullscreen_button(ui, pos2(52., 45.), p);
+            fullscreen_button(ui, art, pos2(60., 37.) / ui.ctx().zoom_factor(), p);
             return false;
         }
-        let back = hit(ui, area(28., 21., 104., 48.));
+        let back = hit(ui, area(37., 25., 40., 40.));
         if back.hovered() {
-            rect(ui, back.rect, 14, p.wash(0.08));
+            rect(ui, back.rect, 8, p.wash(0.08));
         }
         art.icon(ui, "chevron-down", 57., 45., 23., p.ink);
-        label(ui, 83., 45., "收起", 15., p.ink);
-        window_grip(ui, area(136., 0., w - 474., 87.), true);
-        for x in [w / 2. - 48., w / 2. - 43.] {
-            for y in [40., 45., 50.] {
-                ui.painter().circle_filled(pos2(x, y), 1.25, p.grey);
-            }
-        }
-        middle(
-            ui,
-            area(w / 2. - 35., 21., 84., 48.),
-            "正在播放",
-            15.,
-            p.ink,
-        );
         let mode = area(w - 324., 25., 116., 40.);
+        // Only the central title strip moves the window. Leave the former
+        // collapse label and the whole stage outside the drag target.
+        let grip = Rect::from_min_max(pos2(144., 17.), pos2(mode.left() - 2., 70.));
+        window_grip(ui, grip, true);
         let b = hit(ui, mode);
         if b.hovered() {
             rect(ui, mode, 12, p.wash(0.08))
@@ -187,26 +187,9 @@ impl Scene {
         }
         ui.painter()
             .vline(w - 201., 36.0..=54., Stroke::new(1f32, p.wash(0.22)));
-        fullscreen_button(ui, pos2(w - 166., 45.), p);
+        fullscreen_button(ui, art, pos2(w - 166., 45.), p);
         window_buttons(ui, art, 45., p.ink);
-        back.on_hover_text("收起 (N)").clicked()
-    }
-
-    fn background_drag(&self, ui: &Ui) {
-        let c = self.column.expand2(vec2(LYRIC_MARGIN + 8., 8.));
-        let h = self.surface.height();
-        let w = self.surface.width();
-        // Only passive background and artwork. No drag can begin on the
-        // lyric scroller, tab row, song menu, window controls or transport.
-        for r in [
-            area(0., 87., c.left(), h - 87.),
-            area(c.right(), 87., w - c.right(), h - 87.),
-            area(c.left(), 87., c.width(), c.top() - 87.),
-            area(c.left(), c.bottom(), c.width(), h - c.bottom()),
-            area(c.left(), c.top(), c.width(), 65.),
-        ] {
-            window_grip(ui, r, false)
-        }
+        back.on_hover_text("返回上一页 (N)").clicked()
     }
 
     fn vinyl(
@@ -327,7 +310,6 @@ impl View<'_> {
         if scene.header(ui, a, &mut app.discovery.sleeve_mode) {
             app.back()
         }
-        scene.background_drag(ui);
         scene.vinyl(
             ui,
             a,

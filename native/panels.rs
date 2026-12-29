@@ -66,7 +66,7 @@ impl Music {
                     ((screen.height() - 960.) / 2.).max(0.)
                 };
                 rect.min.y += inset + if wide { 86. } else { 70. };
-                rect.max.y -= inset + 88.;
+                rect.max.y -= crate::views::PLAYER_HEIGHT;
             }
             // A click promotes an Area in egui's stacking order. Keep the
             // active dialog directly above its scrim even across reopenings.
@@ -150,6 +150,9 @@ impl Music {
                 let top = (ctx.screen_rect().height() - 960.).max(0.) / 2. + 76.;
                 window
                     .title_bar(false)
+                    // Let the landing page fit all five chart rows. The
+                    // scroll area shrinks to its contents for shorter lists.
+                    .default_height(660.)
                     .anchor(Align2::CENTER_TOP, vec2(29., top))
             } else if matches!(panel, Panel::Queue | Panel::Lyrics) {
                 if self.page == Page::Now {
@@ -294,13 +297,6 @@ impl Music {
                 );
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .small_button("×")
-                    .on_hover_text("关闭搜索 (Esc)")
-                    .clicked()
-                {
-                    self.panel = Panel::None
-                }
                 if primary(ui, "搜网易云").clicked() {
                     self.network_search()
                 }

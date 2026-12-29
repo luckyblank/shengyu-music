@@ -12,6 +12,7 @@ struct Harness {
     now: f64,
     labels: Vec<(String, Pos2)>,
     surfaces: Vec<(Rect, Color32)>,
+    cursor: CursorIcon,
 }
 
 impl Harness {
@@ -30,6 +31,7 @@ impl Harness {
             now: 0.,
             labels: vec![],
             surfaces: vec![],
+            cursor: CursorIcon::Default,
         }
     }
     fn frame(&mut self, events: Vec<Event>) {
@@ -53,6 +55,7 @@ impl Harness {
             self.app.overlay(ctx, &self.art);
         });
         assert!(!out.shapes.is_empty());
+        self.cursor = out.platform_output.cursor_icon;
         self.commands
             .extend(out.viewport_output[&ViewportId::ROOT].commands.clone());
         // A window paints its shadow and surface as one Shape::Vec.
@@ -243,6 +246,47 @@ fn search_field_handles_chinese_text_submit_and_escape_badge_with_window_padding
 }
 
 #[test]
+fn search_popup_has_no_header_close_button_and_keeps_history_removal() {
+    let mut h = Harness::new();
+    for (page, light) in [(Page::Home, true), (Page::Now, false)] {
+        h.app.go(page);
+        h.app.s.light = light;
+        h.app.s.searches = vec!["测试历史".into()];
+        h.app.open_search();
+        h.settle();
+        let popup = h
+            .ctx
+            .memory(|m| m.area_rect(Id::new(("music-panel", Panel::Search as u8))))
+            .unwrap();
+        assert!(popup.bottom() < h.ctx.screen_rect().bottom() - views::PLAYER_HEIGHT);
+        let songs = h.app.hot_tracks();
+        assert_eq!(songs.len(), 10);
+        for rank in ["05", "10"] {
+            assert!(
+                h.labels
+                    .iter()
+                    .any(|(text, pos)| text == rank && popup.shrink(18.).contains(*pos)),
+                "last chart row {rank} should be fully visible inside {popup:?}"
+            );
+        }
+        let buttons: Vec<_> = h.labels.iter().filter(|(s, _)| s == "×").collect();
+        assert_eq!(buttons.len(), 1, "only a history item may have a ×");
+        let pos = buttons[0].1;
+        let history = h.labels.iter().find(|(s, _)| s == "测试历史").unwrap().1;
+        assert!(pos.x > history.x && (pos.y - history.y).abs() < 4.);
+        h.click(pos.x, pos.y);
+        h.settle();
+        assert!(h.app.s.searches.is_empty());
+        assert!(h.app.panel == Panel::Search);
+        assert!(!h.labels.iter().any(|(s, _)| s == "×"));
+        assert!(h.labels.iter().any(|(s, _)| s == "搜曲库"));
+        assert!(h.labels.iter().any(|(s, _)| s == "搜网易云"));
+        h.click(60., 510.);
+        assert!(h.app.panel == Panel::None);
+    }
+}
+
+#[test]
 fn catalog_needs_a_matching_local_recording() {
     let mut app = Music::from_state(State::default(), None);
     assert_eq!(app.resolve("editor-0"), None);
@@ -259,21 +303,26 @@ fn catalog_needs_a_matching_local_recording() {
 }
 
 #[test]
-fn immersive_title_artwork_and_backdrop_move_the_window_but_controls_do_not() {
+fn only_the_center_title_strip_moves_the_player_and_keeps_the_normal_cursor() {
     let mut h = Harness::new();
     h.app.go(Page::Now);
     h.settle();
+    for (x, y) in [(150., 21.), (715., 45.), (1108., 65.)] {
+        h.frame(vec![Event::PointerMoved(pos2(x, y))]);
+        h.settle();
+        assert_eq!(h.cursor, CursorIcon::Default);
+        assert!(h.drag(x, y), "missing grip at {x} {y}");
+    }
     for (x, y) in [
-        (715., 45.),
+        (93., 45.),
+        (139., 45.),
+        (715., 10.),
+        (715., 80.),
         (300., 420.),
         (112., 620.),
         (913., 144.),
         (1360., 500.),
-    ] {
-        assert!(h.drag(x, y), "missing grip at {x} {y}");
-    }
-    for (x, y) in [
-        (80., 45.),
+        (57., 45.),
         (780., 204.),
         (820., 262.),
         (930., 551.),
@@ -286,16 +335,39 @@ fn immersive_title_artwork_and_backdrop_move_the_window_but_controls_do_not() {
     h.app.go(Page::Mv);
     h.settle();
     assert!(h.drag(820., 45.));
-    assert!(h.drag(340., 412.));
+    assert!(!h.drag(340., 412.));
     assert!(!h.drag(911., 612.));
     h.app.go(Page::Now);
     h.settle();
-    h.click(93., 45.);
+    h.click(57., 45.);
     assert_eq!(
         h.app.page,
         Page::Mv,
-        "the entire collapse label is clickable"
+        "the chevron returns to the previous page"
     );
+}
+
+#[test]
+fn player_header_is_icon_only_in_both_themes_and_modes() {
+    let mut h = Harness::new();
+    h.app.go(Page::Now);
+    for name in ["chevron-down", "fullscreen", "exit-fullscreen"] {
+        assert!(h.art.button_icon(name, WHITE).is_some(), "missing {name}");
+    }
+    for light in [false, true] {
+        h.app.s.light = light;
+        for sleeve in [false, true] {
+            h.app.discovery.sleeve_mode = sleeve;
+            h.frame(vec![]);
+            assert!(!h.labels.iter().any(|(label, pos)| {
+                pos.y < 87. && matches!(label.as_str(), "正在播放" | "收起")
+            }));
+            assert!(!h.drag(93., 45.));
+            assert!(h.drag(720., 45.));
+            assert!(!h.drag(300., 420.));
+            assert!(!h.drag(57., 45.));
+        }
+    }
 }
 
 #[test]
@@ -311,6 +383,7 @@ fn fullscreen_uses_the_whole_display_and_retains_controls() {
     h.fullscreen = true;
     h.padding = vec2(240., 60.);
     h.settle();
+    assert!(!h.drag(720., 45.));
     assert!(!h.drag(300., 420.));
     let muted = h.app.s.muted;
     h.click(1591., 1036.);
@@ -319,7 +392,7 @@ fn fullscreen_uses_the_whole_display_and_retains_controls() {
     assert!(h.app.panel == Panel::Queue);
     h.app.panel = Panel::None;
     h.settle();
-    h.click(52., 45.);
+    h.click(60., 37.);
     assert!(h
         .commands
         .iter()
@@ -721,4 +794,207 @@ fn lyric_dialog_uses_one_scroller_and_seeks_on_the_adjusted_timeline() {
     h.settle();
     assert_eq!(h.app.position(), index as f32 * 4. + 1.);
     assert!(h.text_at("回到当前").is_none());
+}
+
+impl Harness {
+    fn seek_fixture(&mut self) {
+        // Rendering this state does not construct an output device or open a source.
+        self.app.s.tracks.push(library::Track {
+            id: "seek-ui-fixture".into(),
+            title: "Progress regression".into(),
+            duration: 240.,
+            ..Default::default()
+        });
+        self.app.reindex();
+        self.app.s.current = Some("seek-ui-fixture".into());
+        self.app.s.position = 60.;
+        self.settle();
+    }
+
+    fn seek_pointer(&mut self, pos: Pos2, pressed: bool) {
+        // Screen coordinates deliberately bypass click(), which offsets normal pages.
+        self.frame(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+    }
+
+    fn click_screen(&mut self, pos: Pos2) {
+        self.frame(vec![Event::PointerMoved(pos)]);
+        self.seek_pointer(pos, true);
+        self.seek_pointer(pos, false);
+    }
+}
+
+#[test]
+fn transport_progress_spans_the_real_viewport_and_hover_reports_the_selected_time() {
+    let mut h = Harness::new();
+    h.seek_fixture();
+    for padding in [Vec2::ZERO, vec2(240., 60.)] {
+        h.padding = padding;
+        h.app.s.position = 24.;
+        h.settle();
+        let screen = vec2(1440., 960.) + padding * 2.;
+        let y = screen.y - 88.;
+        assert!(
+            h.surfaces.iter().any(|(r, _)| {
+                r.left() <= 1.
+                    && r.right() >= screen.x - 1.
+                    && (r.center().y - y).abs() < 4.
+                    && r.height() <= 8.
+            }),
+            "the progress track should span the actual viewport at {screen:?}"
+        );
+        let selected = pos2(screen.x * 0.25, y);
+        h.frame(vec![Event::PointerMoved(selected)]);
+        h.settle();
+        assert!(
+            h.text_at("01:00 / 04:00").is_some(),
+            "hover should expose the pointer time and total duration"
+        );
+        assert_eq!(h.app.position(), 24., "hover must not seek");
+        h.click_screen(selected);
+        assert!((h.app.position() - 60.).abs() < 0.5);
+        assert!(!h.app.loaded && h.app.request.is_none());
+    }
+}
+
+#[test]
+fn immersive_progress_drag_previews_until_release_and_clamps_both_ends() {
+    let mut h = Harness::new();
+    h.app.go(Page::Now);
+    h.fullscreen = true;
+    h.padding = vec2(240., 60.);
+    h.seek_fixture();
+    let width = 1920.;
+    let y = 1080. - 88.;
+    h.commands.clear();
+    h.seek_pointer(pos2(width * 0.25, y), true);
+    h.frame(vec![Event::PointerMoved(pos2(width * 0.8, y))]);
+    assert_eq!(h.app.position(), 60., "dragging should only preview");
+    h.seek_pointer(pos2(width * 0.8, y), false);
+    assert!((h.app.position() - 192.).abs() < 0.5);
+
+    h.seek_pointer(pos2(width * 0.8, y), true);
+    h.frame(vec![Event::PointerMoved(pos2(-200., y))]);
+    assert!((h.app.position() - 192.).abs() < 0.5);
+    h.seek_pointer(pos2(-200., y), false);
+    assert_eq!(h.app.position(), 0.);
+
+    h.seek_pointer(pos2(1., y), true);
+    h.frame(vec![Event::PointerMoved(pos2(width + 200., y))]);
+    assert_eq!(h.app.position(), 0.);
+    h.seek_pointer(pos2(width + 200., y), false);
+    assert_eq!(h.app.position(), 240.);
+    h.click_screen(pos2(1., y));
+    assert!(h.app.position() < 0.5);
+    h.click_screen(pos2(width - 1., y));
+    assert!(h.app.position() > 239.5);
+    assert!(!h
+        .commands
+        .iter()
+        .any(|c| matches!(c, ViewportCommand::StartDrag)));
+    assert!(!h.app.loaded && h.app.request.is_none());
+}
+
+#[test]
+fn progress_cannot_seek_through_dialogs_or_seek_a_live_or_unknown_length_track() {
+    let mut h = Harness::new();
+    h.seek_fixture();
+    for page in [Page::Home, Page::Now] {
+        h.app.go(page);
+        for panel in [Panel::Queue, Panel::Menu, Panel::New] {
+            h.app.s.position = 60.;
+            h.app.target = h.app.current().id.clone();
+            h.app.show(panel);
+            h.settle();
+            h.click_screen(pos2(180., 872.));
+            assert_eq!(h.app.position(), 60., "a dialog dismissal must not seek");
+            h.app.panel = Panel::None;
+            h.settle();
+        }
+    }
+    h.app.save_error = Some("Isolated save warning".into());
+    h.settle();
+    h.click_screen(pos2(180., 872.));
+    assert_eq!(h.app.position(), 60.);
+    h.app.save_error = None;
+
+    h.app.s.tracks.push(library::Track {
+        id: "cnr-seek-ui-fixture".into(),
+        title: "Synthetic live state".into(),
+        duration: 240.,
+        ..Default::default()
+    });
+    h.app.reindex();
+    h.app.s.current = Some("cnr-seek-ui-fixture".into());
+    h.app.s.position = 17.;
+    h.settle();
+    h.click_screen(pos2(1080., 872.));
+    assert_eq!(h.app.position(), 17., "live streams must not expose a seek");
+    h.app.s.current = Some("seek-ui-fixture".into());
+    h.app
+        .s
+        .tracks
+        .iter_mut()
+        .find(|t| t.id == "seek-ui-fixture")
+        .unwrap()
+        .duration = 0.;
+    h.settle();
+    h.click_screen(pos2(1080., 872.));
+    assert_eq!(
+        h.app.position(),
+        17.,
+        "unknown duration must disable seeking"
+    );
+    assert!(!h.app.loaded && h.app.request.is_none());
+}
+
+#[test]
+fn changing_song_or_opening_a_dialog_cancels_an_uncommitted_progress_drag() {
+    let mut h = Harness::new();
+    h.app.go(Page::Now);
+    h.seek_fixture();
+    let start = pos2(360., 872.);
+    let target = pos2(1080., 872.);
+    h.seek_pointer(start, true);
+    h.frame(vec![Event::PointerMoved(target)]);
+    assert_eq!(h.app.position(), 60.);
+
+    h.app.s.tracks.push(library::Track {
+        id: "seek-ui-next".into(),
+        title: "Next synthetic state".into(),
+        duration: 120.,
+        ..Default::default()
+    });
+    h.app.reindex();
+    h.app.s.current = Some("seek-ui-next".into());
+    h.app.s.position = 12.;
+    h.frame(vec![]);
+    h.seek_pointer(target, false);
+    assert_eq!(
+        h.app.position(),
+        12.,
+        "the previous song's drag must not seek the new song"
+    );
+
+    h.seek_pointer(pos2(144., 872.), true);
+    h.frame(vec![Event::PointerMoved(target)]);
+    h.app.show(Panel::Queue);
+    h.frame(vec![]);
+    h.seek_pointer(target, false);
+    assert_eq!(h.app.position(), 12., "a dialog should cancel pending seek");
+    h.app.panel = Panel::None;
+    h.settle();
+    assert_eq!(
+        h.app.position(),
+        12.,
+        "dismissal must not commit a stale drag"
+    );
+    assert!(!h.app.loaded && h.app.request.is_none());
 }

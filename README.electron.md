@@ -1,4 +1,6 @@
-<h1 align="center">声屿音乐</h1>
+# 声屿音乐 Electron 版
+
+> 这里保留本分支的 Electron 功能、构建方式和更新记录。当前 Rust 版请看 [项目首页](README.md) 和 [实机图集](docs/screenshots/README.md)。
 
 <p align="center">基于 Electron + Vue3 + TypeScript 的桌面音乐播放器（electron-vite 构建）</p>
 
@@ -15,17 +17,6 @@
 - **声音整形**：5 段均衡器 + 5 预设、音量淡入淡出、滚轮调音量、睡眠定时器
 - **桌面集成**：无边框窗口、系统托盘、全局媒体键、系统媒体浮窗（SMTC）、应用内快捷键、状态持久化与启动恢复
 - **安全**：本地音频经 `shengyu-media://` 协议（目录白名单 + Range 支持 + CORS）流式供给渲染层
-
-## 页面展示
-
-> 截图为亮色主题实拍（应用默认深色，顶栏一键切换），窗口 1320×768。
-
-|  |  |
-| --- | --- |
-| **发现音乐**<br>Hero、快捷入口、继续聆听、热门推荐<br>![发现音乐](docs/screenshots/discover.png) | **每日推荐**<br>按日期确定性生成的 20 首，含私人雷达<br>![每日推荐](docs/screenshots/daily.png) |
-| **排行榜**<br>网易云榜单、飙升与名次趋势<br>![排行榜](docs/screenshots/charts.png) | **电台**<br>CNR 直播频道、场景电台、分时频道速览<br>![电台](docs/screenshots/radio.png) |
-| **本地音乐**<br>导入曲目与在线收藏同一张表，来源可筛<br>![本地音乐](docs/screenshots/library.png) | **搜索结果**<br>七页签命中计数、来源筛选、歌词命中行<br>![搜索结果](docs/screenshots/search.png) |
-| **听歌报告**<br>播放记录聚合出的画像与 TOP 榜<br>![听歌报告](docs/screenshots/report.png) | **设置**<br>主题、睡眠定时、均衡器与音效、快捷键、歌词<br>![设置](docs/screenshots/settings.png) |
 
 ## 开发
 
