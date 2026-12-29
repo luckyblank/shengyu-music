@@ -21,6 +21,7 @@ impl Desktop {
     pub fn new(_: isize) -> Self {
         Self
     }
+    pub fn window_corners(&mut self, _: bool, _: bool, _: f32) {}
     pub fn can_hide(&self) -> bool {
         false
     }
@@ -152,6 +153,7 @@ mod platform {
 
     pub struct Desktop {
         shared: Arc<Shared>,
+        corners: WindowCorners,
         taskbar: Option<ITaskbarList3>,
         controls: Option<SystemMediaTransportControls>,
         controls_token: Option<EventRegistrationToken>,
@@ -202,6 +204,7 @@ mod platform {
                 let (controls, controls_token) = media_controls(hwnd, &shared);
                 let mut desktop = Self {
                     shared,
+                    corners: WindowCorners::default(),
                     taskbar,
                     controls,
                     controls_token,
@@ -223,6 +226,13 @@ mod platform {
                     desktop.add_toolbar();
                 }
                 desktop
+            }
+        }
+
+        pub fn window_corners(&mut self, square: bool, compact: bool, scale: f32) {
+            let hwnd = self.shared.hwnd.load(Ordering::Relaxed);
+            if hwnd != 0 {
+                self.corners.update(window(hwnd), square, compact, scale)
             }
         }
 
@@ -456,6 +466,80 @@ mod platform {
                 }
                 if self.runtime_initialized {
                     RoUninitialize();
+                }
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct WindowCorners {
+        square: Option<bool>,
+        use_region: bool,
+        region: Option<(i32, i32, i32)>,
+    }
+
+    impl WindowCorners {
+        fn update(&mut self, hwnd: HWND, square: bool, compact: bool, scale: f32) {
+            use windows::Win32::{
+                Foundation::RECT,
+                Graphics::{
+                    Dwm::{
+                        DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+                        DWMWCP_ROUND,
+                    },
+                    Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn, HRGN},
+                },
+                UI::WindowsAndMessaging::{GetWindowRect, IsIconic},
+            };
+            // Prefer anti-aliased native corners and a system shadow. A window
+            // region would disable this effect, so use it only on older systems.
+            if !self.use_region {
+                if self.square == Some(square) {
+                    return;
+                }
+                let mode = if square {
+                    DWMWCP_DONOTROUND
+                } else {
+                    DWMWCP_ROUND
+                };
+                let result = unsafe {
+                    DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_WINDOW_CORNER_PREFERENCE,
+                        std::ptr::from_ref(&mode).cast(),
+                        std::mem::size_of_val(&mode) as u32,
+                    )
+                };
+                if result.is_ok() {
+                    self.square = Some(square);
+                    return;
+                }
+                self.use_region = true;
+            }
+            unsafe {
+                if square {
+                    if self.region.is_some() && SetWindowRgn(hwnd, HRGN::default(), true) != 0 {
+                        self.region = None
+                    }
+                    return;
+                }
+                let mut bounds = RECT::default();
+                if IsIconic(hwnd).as_bool() || GetWindowRect(hwnd, &mut bounds).is_err() {
+                    return;
+                }
+                let (w, h) = (bounds.right - bounds.left, bounds.bottom - bounds.top);
+                let radius = ((if compact { 10. } else { 12. }) * scale).round() as i32;
+                if w <= 0 || h <= 0 || self.region == Some((w, h, radius)) {
+                    return;
+                }
+                let shape = CreateRoundRectRgn(0, 0, w + 1, h + 1, radius * 2, radius * 2);
+                if !shape.is_invalid() {
+                    if SetWindowRgn(hwnd, shape, true) != 0 {
+                        // Windows now owns the HRGN.
+                        self.region = Some((w, h, radius));
+                    } else {
+                        let _ = DeleteObject(shape);
+                    }
                 }
             }
         }

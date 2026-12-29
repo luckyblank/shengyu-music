@@ -23,8 +23,42 @@ pub const CHARTS: [(&str, &str); 10] = [
     ("古典榜", "71384707"),
 ];
 
+// Hand-selected Mandarin tracks from the late-December 2026 Douyin and
+// QQ Music Douyin charts. Only descriptive metadata is shipped. Append new
+// entries instead of reordering: likes and playlists refer to these IDs.
+const DOUYIN: &[(&str, &str, &str, u32, usize)] = &[
+    ("春风吹", "方大同", "Soulboy", 201, 6),
+    ("冬叶", "刘思鉴", "冬叶", 184, 0),
+    ("他只是经过", "h3R3 / 高旭", "他只是经过", 215, 2),
+    ("我不难过", "李荣浩", "我不难过", 298, 15),
+    ("失眠了", "吴琳珂Moske", "吴琳珂", 254, 16),
+    ("解药", "项睿娴", "解药", 175, 9),
+    ("我说想见你", "Fozik佛子克", "我说想见你", 210, 3),
+    ("小夜晚", "回春丹 / 盘尼西林", "小夜晚", 204, 7),
+    ("读心术", "卓文萱", "幸福氧气", 260, 12),
+    ("独白", "单依纯", "独白", 294, 14),
+    ("生如歌", "周深", "生如歌", 264, 5),
+    (
+        "你知道天空有多蓝",
+        "椅子乐团 The Chairs",
+        "爱的对白",
+        237,
+        10,
+    ),
+    ("该怎么写我", "程响", "该怎么写我", 229, 1),
+    ("远去的列车", "徐化文（四熹丸子）", "远去的列车", 240, 17),
+    ("爱像被风吹散的雪", "戎大姨", "爱像被风吹散的雪", 183, 18),
+    ("人无再少年", "半吨兄弟", "人无再少年", 221, 19),
+];
+
+pub fn douyin_ids() -> Vec<String> {
+    (0..DOUYIN.len())
+        .map(|n| format!("editor-douyin-{n}"))
+        .collect()
+}
+
 pub fn featured() -> Vec<Track> {
-    [
+    let mut tracks: Vec<_> = [
         ("水星记", "郭顶", "飞行器的执行周期", 325, 16),
         ("平凡之路", "朴树", "猎户星座", 301, 13),
         ("奇妙能力歌", "陈粒", "如也", 255, 6),
@@ -54,8 +88,22 @@ pub fn featured() -> Vec<Track> {
         art: c,
         ..Default::default()
     })
-    .collect()
+    .collect();
+    tracks.extend(douyin_ids().into_iter().zip(DOUYIN).map(
+        |(id, &(name, artist, album, duration, art))| Track {
+            id,
+            title: name.into(),
+            artist: artist.into(),
+            album: album.into(),
+            duration: duration as f32,
+            art,
+            catalog_only: true,
+            ..Default::default()
+        },
+    ));
+    tracks
 }
+
 /// The six original example texts stored by the Electron project, in milliseconds.
 pub fn demo_lyrics(id: usize) -> Vec<(f32, String)> {
     static LINES: std::sync::OnceLock<Vec<Vec<(u32, String)>>> = std::sync::OnceLock::new();
@@ -181,13 +229,66 @@ pub fn agent() -> Result<ureq::Agent, String> {
         .build();
     Ok(AGENT.get_or_init(|| client).clone())
 }
-fn api(path: &str, params: &[(&str, &str)]) -> Result<Value, String> {
+// Search, the recording resolver and lyric matching share a search endpoint.
+// A "play all" attempt must not multiply requests while it is throttled.
+const RATE_LIMITED: &str = "音乐服务请求频繁，已暂停此类请求，请稍后重试";
+#[derive(Default)]
+struct RateLimits(Mutex<HashMap<&'static str, Instant>>);
+impl RateLimits {
+    fn check(&self, path: &str, now: Instant) -> Result<(), String> {
+        if self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(path)
+            .is_some_and(|&until| now < until)
+        {
+            return Err(RATE_LIMITED.into());
+        }
+        Ok(())
+    }
+
+    fn pause(&self, path: &'static str, now: Instant, seconds: Option<u64>) -> String {
+        let until = now + Duration::from_secs(seconds.unwrap_or(90).clamp(1, 86400));
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(path)
+            .and_modify(|t| *t = (*t).max(until))
+            .or_insert(until);
+        RATE_LIMITED.into()
+    }
+
+    fn validate(&self, path: &'static str, now: Instant, value: &Value) -> Result<(), String> {
+        let code = value["code"].as_i64().unwrap_or(200);
+        match code {
+            200 => Ok(()),
+            429 => Err(self.pause(path, now, None)),
+            405 if ["message", "msg"]
+                .iter()
+                .any(|k| value[k].as_str().is_some_and(|s| s.contains("频繁"))) =>
+            {
+                Err(self.pause(path, now, None))
+            }
+            _ => Err(format!("音乐服务未能处理请求（{code}）")),
+        }
+    }
+}
+
+fn api(path: &'static str, params: &[(&str, &str)]) -> Result<Value, String> {
+    static LIMITS: OnceLock<RateLimits> = OnceLock::new();
+    let limits = LIMITS.get_or_init(RateLimits::default);
+    limits.check(path, Instant::now())?;
     let mut r = agent()?.get(&format!("{API}/{path}"));
     for &(k, v) in params {
         r = r.query(k, v)
     }
     let resp = r.call().map_err(|e| match e {
-        ureq::Error::Status(429, _) => "服务请求过于频繁，请稍后重试".to_owned(),
+        ureq::Error::Status(429, response) => limits.pause(
+            path,
+            Instant::now(),
+            response.header("Retry-After").and_then(|v| v.parse().ok()),
+        ),
         ureq::Error::Status(n, _) => format!("音乐服务暂不可用（{n}）"),
         _ => "连接音乐服务失败，请检查网络后重试".to_owned(),
     })?;
@@ -196,9 +297,7 @@ fn api(path: &str, params: &[(&str, &str)]) -> Result<Value, String> {
     }
     let value: Value = serde_json::from_reader(resp.into_reader().take(MAX_JSON))
         .map_err(|_| "在线服务返回格式有误")?;
-    if let Some(code) = value["code"].as_i64().filter(|&c| c != 200) {
-        return Err(format!("音乐服务未能处理请求（{code}）"));
-    }
+    limits.validate(path, Instant::now(), &value)?;
     Ok(value)
 }
 pub fn trusted_url(raw: &str) -> Option<String> {
@@ -526,6 +625,32 @@ pub fn cover(t: &Track, dir: &std::path::Path) -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn service_throttling_pauses_only_the_affected_route() {
+        let now = Instant::now();
+        let limits = RateLimits::default();
+        let search = "search/get/web";
+        let rejected = serde_json::json!({"code":405,"message":"操作频繁，请稍候再试"});
+        assert_eq!(
+            limits.validate(search, now, &rejected).unwrap_err(),
+            RATE_LIMITED
+        );
+        assert!(limits.check(search, now + Duration::from_secs(60)).is_err());
+        assert!(limits.check("playlist/detail", now).is_ok());
+        limits.pause(search, now, Some(120));
+        limits.pause(search, now, Some(1));
+        assert!(limits
+            .check(search, now + Duration::from_secs(119))
+            .is_err());
+        assert!(limits.check(search, now + Duration::from_secs(120)).is_ok());
+        let other = serde_json::json!({"code":405,"msg":"其他错误"});
+        assert_ne!(
+            limits.validate("other", now, &other).unwrap_err(),
+            RATE_LIMITED
+        );
+        assert!(limits.check("other", now).is_ok());
+    }
+
     #[test]
     fn demo_lyrics_use_seconds_and_match_the_six_local_examples() {
         for (i, song) in demos().iter().enumerate() {

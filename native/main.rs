@@ -11,6 +11,7 @@ mod instance;
 mod library;
 mod lyrics;
 mod model;
+mod now_playing;
 mod online;
 mod panels;
 mod playback;
@@ -41,9 +42,9 @@ struct Player {
     frames: usize,
     mini: bool,
     hidden: bool,
-    full: bool,
     instance: Option<instance::Instance>,
     requested_capture: bool,
+    capture_fullscreen: bool,
     closing: bool,
 }
 fn main() -> eframe::Result<()> {
@@ -63,6 +64,8 @@ fn main() -> eframe::Result<()> {
         },
         Err(_) => None,
     };
+    let capture = std::env::var_os("SHENGYU_CAPTURE").map(PathBuf::from);
+    let screen = std::env::var("SHENGYU_SCREEN").unwrap_or_default();
     let viewport = ViewportBuilder::default()
         .with_inner_size([1320., 880.])
         .with_min_inner_size([480., 134.])
@@ -86,9 +89,8 @@ fn main() -> eframe::Result<()> {
 
             let art = Art::new(ctx);
             let mut app = Music::new();
-            let capture = std::env::var_os("SHENGYU_CAPTURE").map(PathBuf::from);
             if capture.is_some() {
-                app.page = match std::env::var("SHENGYU_SCREEN").unwrap_or_default().as_str() {
+                app.page = match screen.as_str() {
                     "daily" => Page::Daily,
                     "dailysongs" => {
                         app.discovery.daily_tab = 5;
@@ -103,7 +105,21 @@ fn main() -> eframe::Result<()> {
                         Page::Home
                     }
                     "report" => Page::Report,
-                    "now" => Page::Now,
+                    "now" | "fullscreen" => Page::Now,
+                    "sleeve" => {
+                        app.discovery.sleeve_mode = true;
+                        Page::Now
+                    }
+                    "douyin" => {
+                        app.playlist = views::DOUYIN_LIST;
+                        Page::Playlist
+                    }
+                    "lightmenu" => {
+                        app.s.light = true;
+                        app.target = app.current().id.clone();
+                        app.show(Panel::Menu);
+                        Page::Charts
+                    }
                     "library" => Page::Library,
                     "radio" => Page::Radio,
                     "settings" => Page::Settings,
@@ -177,16 +193,27 @@ fn main() -> eframe::Result<()> {
                 frames: 0,
                 mini: false,
                 hidden: false,
-                full: false,
                 instance,
                 requested_capture: false,
+                capture_fullscreen: screen == "fullscreen",
                 closing: false,
             }))
         }),
     )
 }
+fn fullscreen(ctx: &Context) -> bool {
+    ctx.input(|i| i.viewport().fullscreen.unwrap_or(false))
+}
+
+fn toggle_fullscreen(ctx: &Context) {
+    ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!fullscreen(ctx)));
+}
+
 impl Player {
     fn toggle_mini(&mut self, ctx: &Context) {
+        if fullscreen(ctx) {
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+        }
         self.mini = !self.mini;
         self.app.panel = Panel::None;
         ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
@@ -209,9 +236,15 @@ impl Player {
                 self.toggle_mini(ctx)
             } else if self.app.panel != Panel::None {
                 self.app.panel = Panel::None
+            } else if fullscreen(ctx) {
+                toggle_fullscreen(ctx)
             } else {
                 self.app.back()
             }
+            return;
+        }
+        if !self.mini && ctx.input(|i| i.key_pressed(Key::F11)) {
+            toggle_fullscreen(ctx);
             return;
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K)) {
@@ -267,10 +300,6 @@ impl Player {
         }
         if hot(Key::Q) {
             a.show(Panel::Queue)
-        }
-        if hot(Key::F11) {
-            self.full = !self.full;
-            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.full))
         }
     }
 }
@@ -337,6 +366,12 @@ impl eframe::App for Player {
             );
             self.last_update = Instant::now()
         }
+        let square = fullscreen(ctx) || ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        self.desktop.window_corners(
+            square,
+            self.mini,
+            ctx.native_pixels_per_point().unwrap_or(1.),
+        );
         let size = ctx.screen_rect().size();
         let native = size * ctx.zoom_factor();
         let zoom = if self.mini {
@@ -380,7 +415,12 @@ impl eframe::App for Player {
             );
         }
         if let Some(path) = self.capture.as_ref() {
+            // Exercise the real F11 transition after the native window exists.
+            if self.capture_fullscreen && self.frames == 2 && !fullscreen(ctx) {
+                toggle_fullscreen(ctx)
+            }
             if self.frames >= 12
+                && (!self.capture_fullscreen || fullscreen(ctx))
                 && !self.requested_capture
                 && self.app.scan.is_none()
                 && (self.app.panel != Panel::Poster || self.app.poster.ready())
@@ -439,6 +479,10 @@ fn draw_window(ctx: &Context, app: &mut Music, art: &Art, compact: bool) -> (boo
             let view = ui.max_rect();
             let target = if compact {
                 vec2(540., 150.)
+            } else if matches!(app.page, Page::Now | Page::Mv) {
+                // Keep controls at their design size while the artwork and
+                // bottom bar fill the true viewport, including wide displays.
+                view.size().max(vec2(1440., 960.))
             } else {
                 vec2(1440., 960.)
             };

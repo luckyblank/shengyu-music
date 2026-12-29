@@ -23,7 +23,9 @@ pub fn visual(ui: &mut Ui, art: &Art, t: &Track, spectrum: [f32; 32], seconds: f
         art::rgb(0xf0be79),
         art::rgb(0xb296ff),
     ][scene];
-    let c = pos2(464., 434.);
+    let dx = (r.width() - 1440.) * 0.5;
+    let dy = (r.height() - 960.) * 0.5;
+    let c = pos2(464. + dx, 434. + dy);
     let level = |i: usize| spectrum[i % 32].clamp(0., 1.);
     let energy = (0..32).map(level).sum::<f32>() / 32.;
     paint.rect_filled(r, 0, art::rgb(0x080e14));
@@ -134,16 +136,16 @@ pub fn visual(ui: &mut Ui, art: &Art, t: &Track, spectrum: [f32; 32], seconds: f
     art.record(ui, art.texture(t), c.x, c.y, 191., seconds);
     art::label(
         ui,
-        838.,
-        280.,
+        838. + dx,
+        280. + dy,
         format!("声屿音乐     /     {}  0{}", SCENES[scene + 1], scene + 1),
         15.,
         accent,
     );
     art::font(
         ui,
-        834.,
-        359.,
+        834. + dx,
+        359. + dy,
         &art::shorten(&t.title, 11),
         48.,
         Color32::WHITE,
@@ -151,16 +153,16 @@ pub fn visual(ui: &mut Ui, art: &Art, t: &Track, spectrum: [f32; 32], seconds: f
     );
     art::label(
         ui,
-        840.,
-        422.,
+        840. + dx,
+        422. + dy,
         art::shorten(&t.artist, 24),
         21.,
         Color32::from_gray(228),
     );
     art::label(
         ui,
-        840.,
-        460.,
+        840. + dx,
+        460. + dy,
         art::shorten(&t.album, 27),
         15.,
         Color32::from_gray(175),
@@ -168,7 +170,7 @@ pub fn visual(ui: &mut Ui, art: &Art, t: &Track, spectrum: [f32; 32], seconds: f
     for i in 0..32 {
         let height = 3. + level(i) * 65.;
         paint.rect_filled(
-            art::area(840. + i as f32 * 8., 554. - height, 4., height),
+            art::area(840. + dx + i as f32 * 8., 554. + dy - height, 4., height),
             2,
             accent,
         );
@@ -264,7 +266,8 @@ pub fn lyrics(ui: &mut Ui, lines: &Sheet, time: f32, color: [u8; 3]) -> Option<f
         active_color = Color32::from_rgb(color[0] / 2, color[1] / 2, color[2] / 2)
     }
     let mut seek = None;
-    let padding = (ui.available_height() * 0.40).max(12.0);
+    let viewport = ui.max_rect().intersect(ui.clip_rect());
+    let padding = (ui.available_height() * 0.32).max(12.0);
     ScrollArea::vertical()
         .id_salt(("lyric-scroll", key))
         .auto_shrink([false, false])
@@ -295,7 +298,7 @@ pub fn lyrics(ui: &mut Ui, lines: &Sheet, time: f32, color: [u8; 3]) -> Option<f
                     split,
                     font,
                     col,
-                    Color32::from_gray(if dark { 145 } else { 119 }),
+                    Color32::from_gray(if dark { 222 } else { 101 }),
                     (ui.available_width() - 32.).max(40.),
                 ));
                 let h = galley.size().y.max(30.0) + 23.0;
@@ -308,11 +311,19 @@ pub fn lyrics(ui: &mut Ui, lines: &Sheet, time: f32, color: [u8; 3]) -> Option<f
                         Color32::from_white_alpha(7),
                     );
                 }
-                ui.painter().galley(
-                    pos2(r.left() + 12.0, r.center().y - galley.size().y / 2.0),
-                    galley,
-                    col,
-                );
+                let top = r.center().y - galley.size().y / 2.;
+                let clearance =
+                    (top - viewport.top()).min(viewport.bottom() - top - galley.size().y);
+                let opacity = if galley.size().y + 38. >= viewport.height() {
+                    1.
+                } else {
+                    ((clearance + 2.) / 35.).clamp(0., 1.)
+                };
+                if opacity > 0. && r.intersects(viewport) {
+                    let mut painter = ui.painter().clone();
+                    painter.multiply_opacity(opacity);
+                    painter.galley(pos2(r.left() + 12., top), galley, col);
+                }
                 if auto && active {
                     response.scroll_to_me(Some(Align::Center));
                 }

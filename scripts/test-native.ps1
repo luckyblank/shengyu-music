@@ -103,6 +103,37 @@ function Invoke-ShengyuScreen([string]$Screen, [switch]$ImportAudio) {
     }
 }
 
+function Wait-ShengyuWindow([IntPtr]$Window, [string]$Bounds, [int]$Corner, [bool]$Zoomed) {
+    for ($n = 0; $n -lt 100; $n++) {
+        $size = [ShengyuSmokeWindow]::WindowBounds($Window)
+        $mode = [ShengyuSmokeWindow]::Corner($Window)
+        $zoom = [ShengyuSmokeWindow]::IsZoomed($Window)
+        # Earlier Windows releases do not expose DWMWA_WINDOW_CORNER_PREFERENCE.
+        if ((!$Bounds -or $Bounds -eq $size) -and ($mode -lt 0 -or $mode -eq $Corner) -and
+            ($zoom -eq $Zoomed -or $Bounds -eq [ShengyuSmokeWindow]::DisplayBounds($Window))) { return }
+        Start-Sleep -Milliseconds 100
+    }
+    throw "Window state mismatch. Expected $Bounds corner $Corner maximized $Zoomed, got $size corner $mode maximized $zoom."
+}
+
+function Test-ShengyuWindow([IntPtr]$Window) {
+    Wait-ShengyuWindow $Window '' 2 $false
+    $original = [ShengyuSmokeWindow]::WindowBounds($Window)
+    $display = [ShengyuSmokeWindow]::DisplayBounds($Window)
+    [void][ShengyuSmokeWindow]::ShowWindowAsync($Window,3)
+    Wait-ShengyuWindow $Window '' 1 $true
+    [void][ShengyuSmokeWindow]::ShowWindowAsync($Window,9)
+    Wait-ShengyuWindow $Window $original 2 $false
+    Write-Host "PASS maximize and restore, corner preference $([ShengyuSmokeWindow]::Corner($Window))"
+    [ShengyuSmokeWindow]::Key($Window,0x4e) # N
+    Start-Sleep -Milliseconds 300
+    [ShengyuSmokeWindow]::Key($Window,0x7a) # F11
+    Wait-ShengyuWindow $Window $display 1 $false
+    [ShengyuSmokeWindow]::Key($Window,0x1b) # Escape
+    Wait-ShengyuWindow $Window $original 2 $false
+    Write-Host "PASS F11 filled monitor $display and Escape restored $original"
+}
+
 function Test-ShengyuInstance {
     $env:SHENGYU_CAPTURE = $null
     $env:SHENGYU_SCREEN = $null
@@ -113,6 +144,40 @@ function Test-ShengyuInstance {
 using System;
 using System.Runtime.InteropServices;
 public static class ShengyuSmokeWindow {
+    [StructLayout(LayoutKind.Sequential)] public struct Bounds {
+        public int Left,Top,Right,Bottom;
+        public override string ToString() { return string.Format("{0},{1}:{2}x{3}",Left,Top,Right-Left,Bottom-Top); }
+    }
+    [StructLayout(LayoutKind.Sequential)] struct Monitor {
+        public int Size; public Bounds Area,Work; public int Flags;
+    }
+    [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd, out Bounds rect);
+    [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr hwnd, int flags);
+    [DllImport("user32.dll")] static extern bool GetMonitorInfoW(IntPtr h,ref Monitor info);
+    [DllImport("user32.dll")] static extern uint MapVirtualKeyW(uint key, uint type);
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out int value, int size);
+    public static int Corner(IntPtr hwnd) {
+        int value;
+        return DwmGetWindowAttribute(hwnd, 33, out value, 4) == 0 ? value : -1;
+    }
+    public static string WindowBounds(IntPtr hwnd) {
+        Bounds r;
+        if (!GetWindowRect(hwnd,out r)) throw new Exception("Cannot inspect app window");
+        return r.ToString();
+    }
+    public static string DisplayBounds(IntPtr hwnd) {
+        Monitor info=new Monitor();
+        info.Size=Marshal.SizeOf(typeof(Monitor));
+        if (!GetMonitorInfoW(MonitorFromWindow(hwnd,2),ref info)) throw new Exception("Cannot inspect monitor");
+        return info.Area.ToString();
+    }
+    public static void Key(IntPtr hwnd,uint code) {
+        // Directed at this test window only. Never send global input.
+        int scan=((int)MapVirtualKeyW(code,0)<<16)|1;
+        PostMessageW(hwnd,0x100,(IntPtr)code,(IntPtr)scan);
+        PostMessageW(hwnd,0x101,(IntPtr)code,(IntPtr)(scan|unchecked((int)0xc0000000)));
+    }
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hwnd,int cmd);
     [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hwnd,uint msg,IntPtr w,IntPtr l);
@@ -136,6 +201,8 @@ public static class ShengyuSmokeWindow {
         for ($n = 0; $n -lt 100 -and ![ShengyuSmokeWindow]::IsWindowVisible($window); $n++) {
             Start-Sleep -Milliseconds 100
         }
+        if (![ShengyuSmokeWindow]::IsWindowVisible($window)) { throw 'Primary window is not visible' }
+        Test-ShengyuWindow $window
         [void][ShengyuSmokeWindow]::ShowWindowAsync($window,0)
         for ($n = 0; $n -lt 50 -and [ShengyuSmokeWindow]::IsWindowVisible($window); $n++) {
             Start-Sleep -Milliseconds 100
@@ -170,9 +237,9 @@ try {
     if (!(Test-FixtureSaved $profileRoot)) { throw 'Unicode audio and sidecar import failed' }
     $screens = @('home','now')
     if ($AllScreens) {
-        $screens += @('daily','dailysongs','stories','latest','report','radio','settings','charts',
+        $screens += @('fullscreen','sleeve','douyin','daily','dailysongs','stories','latest','report','radio','settings','charts',
             'time','favorites','search','searchbox','versions','lyrics','queue','menu','poster',
-            'eq','mv','artist','album','light')
+            'eq','mv','artist','album','lightmenu','light')
     }
     foreach ($screen in $screens) { Invoke-ShengyuScreen $screen }
     if (!(Test-FixtureSaved $profileRoot)) { throw 'Restart did not retain the imported track' }

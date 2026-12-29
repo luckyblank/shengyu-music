@@ -7,6 +7,7 @@ pub struct View<'a> {
     pub art: &'a Art,
     pub p: Palette,
 }
+pub(crate) const DOUYIN_LIST: usize = usize::MAX - 100;
 pub(crate) fn key(i: usize) -> String {
     format!("editor-{i}")
 }
@@ -48,6 +49,61 @@ pub(crate) const SCENES: [[usize; 6]; 7] = [
     [6, 4, 7, 10, 0, 11],
     [9, 1, 3, 7, 8, 5],
 ];
+fn toggle_maximized(ui: &Ui) {
+    let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+    ui.ctx()
+        .send_viewport_cmd(ViewportCommand::Maximized(!maximized))
+}
+
+/// The rectangles are in the same coordinates as the painted controls. Never
+/// put a grip underneath a button: egui can give a press to both a click
+/// widget and a different drag widget behind it.
+pub(super) fn window_grip(ui: &Ui, r: Rect, title: bool) {
+    if !r.is_positive() || ui.input(|i| i.viewport().fullscreen.unwrap_or(false)) {
+        return;
+    }
+    let id = ui
+        .id()
+        .with(("window-grip", r.min.x.to_bits(), r.min.y.to_bits()));
+    let grip = ui.interact(r, id, Sense::click_and_drag());
+    if grip.drag_started_by(PointerButton::Primary) {
+        ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag)
+    }
+    if title && grip.double_clicked() {
+        toggle_maximized(ui)
+    }
+    let cursor = if grip.dragged() {
+        CursorIcon::Grabbing
+    } else {
+        CursorIcon::Grab
+    };
+    let grip = grip.on_hover_cursor(cursor);
+    if title {
+        grip.on_hover_text("拖动移动窗口，双击最大化或还原");
+    }
+}
+
+pub(super) fn window_buttons(ui: &Ui, art: &Art, y: f32, col: Color32) {
+    let right = ui.max_rect().right();
+    if art.ib(ui, "minimize", (right - 124., y), 17., col, "最小化") {
+        ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true))
+    }
+    if !ui.input(|i| i.viewport().fullscreen.unwrap_or(false)) {
+        let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+        let (icon, tip) = if maximized {
+            ("restore", "还原")
+        } else {
+            ("maximize", "最大化")
+        };
+        if art.ib(ui, icon, (right - 84., y), 17., col, tip) {
+            toggle_maximized(ui)
+        }
+    }
+    if art.ib(ui, "close", (right - 44., y), 19., col, "退出") {
+        ui.ctx().send_viewport_cmd(ViewportCommand::Close)
+    }
+}
+
 impl View<'_> {
     pub fn draw(&mut self, mini: &mut bool, hide: &mut bool) {
         let p = self.p;
@@ -65,6 +121,24 @@ impl View<'_> {
                     scene,
                 );
                 let ui = &*self.ui;
+                let bounds = ui.max_rect();
+                let width = bounds.width();
+                let height = bounds.height();
+                let dx = (width - 1440.) * 0.5;
+                let dy = (height - 960.) * 0.5;
+                window_grip(ui, area(660., 0., width - 811., 82.), true);
+                // Keep scene tabs, actions, lyric links and transport outside the drag surface.
+                for r in [
+                    area(0., 82., width, 504. + dy),
+                    area(0., 586. + dy, 823. + dx, 55.),
+                    area(999. + dx, 586. + dy, width - 999. - dx, 55.),
+                    area(0., 641. + dy, width, 112.),
+                    area(0., 753. + dy, 207. + dx, 119. + dy),
+                    area(1233. + dx, 753. + dy, 207. + dx, 119. + dy),
+                    area(207. + dx, 834. + dy, 1026., 38. + dy),
+                ] {
+                    window_grip(ui, r, false)
+                }
                 for (i, title) in effects::SCENES.iter().enumerate() {
                     let active = scene == i;
                     if pill(
@@ -80,7 +154,7 @@ impl View<'_> {
                 let at = self.app.lyric_time();
                 if let Some(n) = self.app.lyrics.current(at) {
                     let lyric = &self.app.lyrics[n].1;
-                    let r = area(220., 761., 1000., 64.);
+                    let r = area(220. + dx, 761. + dy, 1000., 64.);
                     middle(ui, r, &shorten(lyric, 40), 25., WHITE);
                     if hit(ui, r).clicked() {
                         self.app.show(Panel::Lyrics)
@@ -89,7 +163,7 @@ impl View<'_> {
                 if self.art.ib(
                     ui,
                     "heart",
-                    (854., 612.),
+                    (854. + dx, 612. + dy),
                     23.,
                     if self.app.s.liked.contains(&id) {
                         ACC
@@ -102,18 +176,22 @@ impl View<'_> {
                 }
                 if self
                     .art
-                    .ib(ui, "lyrics", (911., 612.), 23., WHITE, "同步歌词")
+                    .ib(ui, "lyrics", (911. + dx, 612. + dy), 23., WHITE, "同步歌词")
                 {
                     self.app.show(Panel::Lyrics)
                 }
                 if self
                     .art
-                    .ib(ui, "more", (968., 612.), 23., WHITE, "歌曲操作")
+                    .ib(ui, "more", (968. + dx, 612. + dy), 23., WHITE, "歌曲操作")
                 {
                     self.app.target = id;
                     self.app.show(Panel::Menu)
                 }
-                if self.art.ib(ui, "close", (1390., 47.), 24., WHITE, "返回") {
+                crate::now_playing::fullscreen_button(ui, pos2(width - 103., 47.));
+                if self
+                    .art
+                    .ib(ui, "close", (width - 50., 47.), 24., WHITE, "返回")
+                {
                     self.app.back()
                 }
                 let saved = self.p;
@@ -122,7 +200,10 @@ impl View<'_> {
                 self.p = saved;
                 return;
             }
-            Page::Now => self.now(),
+            Page::Now => {
+                self.now();
+                self.p = Palette::new(false);
+            }
             _ => {
                 self.sidebar();
                 match self.app.page {
@@ -387,21 +468,12 @@ impl View<'_> {
                 self.app.open_search()
             }
         }
-        let grip = ui.interact(
-            area(bar.right() + 12., 3., (1030. - bar.right()).max(80.), 64.),
-            Id::new("grip"),
-            Sense::click_and_drag(),
+        window_grip(
+            ui,
+            area(bar.right() + 8., 0., 1056. - bar.right(), 72.),
+            true,
         );
-        if grip.drag_started() {
-            ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag)
-        }
-        let maximize = || {
-            let m = ui.input(|i| i.viewport().maximized.unwrap_or(false));
-            ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!m))
-        };
-        if grip.double_clicked() {
-            maximize()
-        }
+        window_grip(ui, area(196., 0., 47., 72.), true);
         photo(ui, &art.sleeves[13], area(1066., 22., 32., 32.), 16);
         label(
             ui,
@@ -439,27 +511,37 @@ impl View<'_> {
         if art.ib(ui, "chevron-down", (1276., 38.), 18., col, "隐藏到托盘") {
             *hide = true
         }
-        if art.ib(ui, "minimize", (1316., 38.), 17., col, "最小化") {
-            ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true))
-        }
-        if art.ib(ui, "maximize", (1356., 38.), 17., col, "最大化或还原") {
-            maximize()
-        }
-        if art.ib(ui, "close", (1396., 38.), 19., col, "退出") {
-            ui.ctx().send_viewport_cmd(ViewportCommand::Close)
-        }
+        window_buttons(ui, art, 38., col);
     }
     fn player(&mut self, mini: &mut bool) {
         let ui = &*self.ui;
         let p = self.p;
         let art = self.art;
-        rect(ui, area(0., 872., 1440., 88.), 0, p.panel);
-        line(ui, 0., 872., 1440., p.line);
+        let w = ui.max_rect().width();
+        let right = w - 1440.;
+        let center = right / 2.;
+        let bottom = ui.max_rect().height() - 960.;
+        rect(ui, area(0., 872. + bottom, w, 88.), 0, p.panel);
+        line(ui, 0., 872. + bottom, w, p.line);
         let t = self.app.current().clone();
-        art.record(ui, art.texture(&t), 59., 916., 30., self.app.position());
-        bold(ui, 104., 903., shorten(&t.title, 11), 16., p.ink);
-        label(ui, 104., 929., shorten(&t.artist, 14), 13., p.faint);
-        if hit(ui, area(20., 878., 265., 76.)).clicked() {
+        art.record(
+            ui,
+            art.texture(&t),
+            59.,
+            916. + bottom,
+            30.,
+            self.app.position(),
+        );
+        bold(ui, 104., 903. + bottom, shorten(&t.title, 11), 16., p.ink);
+        label(
+            ui,
+            104.,
+            929. + bottom,
+            shorten(&t.artist, 14),
+            13.,
+            p.faint,
+        );
+        if hit(ui, area(20., 878. + bottom, 265., 76.)).clicked() {
             if self.app.page == Page::Now {
                 self.app.back()
             } else {
@@ -469,7 +551,7 @@ impl View<'_> {
         if art.ib(
             ui,
             "heart",
-            (301., 916.),
+            (301., 916. + bottom),
             21.,
             if self.app.s.liked.contains(&t.id) {
                 ACC
@@ -480,7 +562,7 @@ impl View<'_> {
         ) {
             self.app.like(&t.id)
         }
-        if art.ib(ui, "more", (342., 916.), 22., p.grey, "歌曲菜单") {
+        if art.ib(ui, "more", (342., 916. + bottom), 22., p.grey, "歌曲菜单") {
             self.app.target = t.id.clone();
             self.app.show(Panel::Menu)
         }
@@ -489,28 +571,39 @@ impl View<'_> {
                 label(
                     ui,
                     375.,
-                    905.,
+                    905. + bottom,
                     format!("加载中 · {}", shorten(&next.title, 8)),
                     13.,
                     ACC,
                 )
             }
-            if pill(ui, area(373., 919., 64., 24.), "取消", p.raised, p.grey) {
+            if pill(
+                ui,
+                area(373., 919. + bottom, 64., 24.),
+                "取消",
+                p.raised,
+                p.grey,
+            ) {
                 self.app.toggle()
             }
         } else if let Some((id, error)) = self.app.playback.failed.clone() {
-            let r = area(381., 893., 103., 31.);
+            let r = area(381., 893. + bottom, 103., 31.);
             rect(ui, r, 14, p.raised);
             middle(ui, r, "播放失败 · 重试", 12., ACC);
             if hit(ui, r).on_hover_text(error).clicked() {
                 self.app.retry_track(&id)
             }
         } else if self.app.playback.buffering() {
-            label(ui, 383., 906., "正在缓冲…", 13., p.grey)
+            label(ui, 383., 906. + bottom, "正在缓冲…", 13., p.grey)
         } else if self.app.audio.playing() {
             for (i, v) in self.app.audio.spectrum().iter().step_by(2).enumerate() {
                 let h = (*v * 29.).clamp(2., 28.);
-                rect(ui, area(395. + i as f32 * 4., 917. - h / 2., 2., h), 1, ACC);
+                rect(
+                    ui,
+                    area(395. + i as f32 * 4., 917. + bottom - h / 2., 2., h),
+                    1,
+                    ACC,
+                );
             }
         }
         let mode = self.app.s.mode;
@@ -518,7 +611,7 @@ impl View<'_> {
         if art.ib(
             ui,
             ["arrow", "repeat", "repeat-one", "shuffle"][mode],
-            (605., 906.),
+            (605. + center, 906. + bottom),
             20.,
             p.grey,
             modes[mode],
@@ -527,12 +620,12 @@ impl View<'_> {
             self.app.notify(modes[self.app.s.mode]);
             self.app.reset_queue()
         }
-        self.transport(720., 906.);
+        self.transport(720. + center, 906. + bottom);
         let ui = &*self.ui;
         if art.ib(
             ui,
             "equalizer",
-            (835., 906.),
+            (835. + center, 906. + bottom),
             19.,
             if self.app.page == Page::Mv {
                 ACC
@@ -550,7 +643,7 @@ impl View<'_> {
         if t.id.starts_with("cnr-") {
             middle(
                 ui,
-                area(520., 931., 400., 17.),
+                area(520. + center, 931. + bottom, 400., 17.),
                 if self.app.audio.playing() {
                     "LIVE   ·   正在收听电台"
                 } else {
@@ -562,9 +655,16 @@ impl View<'_> {
         } else {
             let pos = self.app.position();
             let d = t.duration.max(1.);
-            label(ui, 465., 939., timestamp(pos), 12., p.faint);
-            label(ui, 940., 939., timestamp(d), 12., p.faint);
-            if let Some(v) = slider(ui, 510., 939., 412., pos / d, p.line, ACC) {
+            label(
+                ui,
+                465. + center,
+                939. + bottom,
+                timestamp(pos),
+                12.,
+                p.faint,
+            );
+            label(ui, 940. + center, 939. + bottom, timestamp(d), 12., p.faint);
+            if let Some(v) = slider(ui, 510. + center, 939. + bottom, 412., pos / d, p.line, ACC) {
                 self.app.seek(v * d)
             }
         }
@@ -575,7 +675,7 @@ impl View<'_> {
             } else {
                 "volume"
             },
-            (1111., 916.),
+            (1111. + right, 916. + bottom),
             20.,
             p.grey,
             "静音",
@@ -584,8 +684,8 @@ impl View<'_> {
         }
         if let Some(v) = slider(
             ui,
-            1133.,
-            916.,
+            1133. + right,
+            916. + bottom,
             85.,
             if self.app.s.muted {
                 0.
@@ -597,27 +697,48 @@ impl View<'_> {
         ) {
             self.app.volume(v)
         }
-        if ui.rect_contains_pointer(area(1090., 887., 145., 58.)) {
+        if ui.rect_contains_pointer(area(1090. + right, 887. + bottom, 145., 58.)) {
             let d = ui.input(|i| i.raw_scroll_delta.y);
             if d != 0. {
                 self.app.volume(self.app.s.volume + d.signum() * 0.05)
             }
         }
-        if art.ib(ui, "sliders", (1255., 916.), 20., p.grey, "均衡器") {
+        if art.ib(
+            ui,
+            "sliders",
+            (1255. + right, 916. + bottom),
+            20.,
+            p.grey,
+            "均衡器",
+        ) {
             self.app.show(Panel::Eq)
         }
-        let word = area(1283., 899., 35., 34.);
+        let word = area(1283. + right, 899. + bottom, 35., 34.);
         middle(ui, word, "词", 17., p.grey);
         if hit(ui, word).clicked() {
             self.app.show(Panel::Lyrics)
         }
-        if art.ib(ui, "mini", (1347., 916.), 19., p.grey, "迷你播放窗") {
+        if art.ib(
+            ui,
+            "mini",
+            (1347. + right, 916. + bottom),
+            19.,
+            p.grey,
+            "迷你播放窗",
+        ) {
             *mini = true
         }
-        if art.ib(ui, "queue", (1391., 916.), 24., p.grey, "播放队列") {
+        if art.ib(
+            ui,
+            "queue",
+            (1391. + right, 916. + bottom),
+            24.,
+            p.grey,
+            "播放队列",
+        ) {
             self.app.show(Panel::Queue)
         }
-        let badge = area(1398., 896., 25., 16.);
+        let badge = area(1398. + right, 896. + bottom, 25., 16.);
         rect(ui, badge, 8, ACC);
         middle(
             ui,
@@ -682,10 +803,9 @@ impl View<'_> {
     pub fn mini(&mut self, show: &mut bool) {
         let ui = &*self.ui;
         let t = self.app.current().clone();
-        let grip = ui.interact(area(0., 0., 479., 42.), Id::new("mini_drag"), Sense::drag());
-        if grip.drag_started() {
-            ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag)
-        }
+        window_grip(ui, area(0., 0., 327., 101.), false);
+        window_grip(ui, area(327., 0., 164., 42.), false);
+        window_grip(ui, area(0., 101., 132., 49.), false);
         self.art
             .record(ui, self.art.texture(&t), 69., 75., 54., self.app.position());
         bold(ui, 148., 47., shorten(&t.title, 10), 20., self.p.ink);
@@ -887,6 +1007,7 @@ impl View<'_> {
         }
         for (i, (n, t, sub)) in [
             (2, "每日推荐", "今天的歌单"),
+            (6, "抖音热歌", "中文精选"),
             (4, "私人雷达", "按收藏推荐"),
             (14, "收藏回听", "喜欢的旋律"),
             (13, "心情歌单", "随此刻心情"),
@@ -895,8 +1016,8 @@ impl View<'_> {
         .iter()
         .enumerate()
         {
-            let x = 258. + i as f32 * 236.;
-            let button = hit(ui, area(x, 458., 199., 82.));
+            let x = 258. + i as f32 * 194.;
+            let button = hit(ui, area(x, 458., 182., 82.));
             a.disc(ui, &a.sleeves[*n], x + 31., 498., 31.);
             bold(
                 ui,
@@ -911,11 +1032,15 @@ impl View<'_> {
                 match i {
                     0 => self.app.go(Page::Daily),
                     1 => {
+                        self.app.playlist = DOUYIN_LIST;
+                        self.app.go(Page::Playlist)
+                    }
+                    2 => {
                         self.app.seed += 1;
                         self.app.go(Page::Daily)
                     }
-                    2 => self.app.go(Page::Liked),
-                    3 => {
+                    3 => self.app.go(Page::Liked),
+                    4 => {
                         self.app.scene = 1;
                         self.app.go(Page::Daily)
                     }
@@ -1173,115 +1298,6 @@ impl View<'_> {
             }
         }
     }
-    fn now(&mut self) {
-        let ui = &*self.ui;
-        let a = self.art;
-        let t = self.app.current().clone();
-        crop(
-            ui,
-            &a.mercury,
-            area(0., 0., 1440., 872.),
-            area(0.185, 0., 0.66, 1.),
-            0,
-        );
-        rect(
-            ui,
-            area(0., 0., 1440., 872.),
-            0,
-            Color32::from_rgba_unmultiplied(4, 17, 23, 195),
-        );
-        if a.ib(ui, "chevron-down", (59., 45.), 24., WHITE, "收起") {
-            self.app.back()
-        }
-        label(ui, 86., 45., "收起", 15., WHITE);
-        label(ui, 674., 45., "正在播放", 15., WHITE);
-        a.record(ui, a.texture(&t), 541., 442., 213., self.app.position());
-        photo(ui, a.texture(&t), area(160., 221., 442., 442.), 6);
-        let c = rgb(0xb8c7c9);
-        label(ui, 846., 205., shorten(&t.album, 24), 17., rgb(0xf3dab5));
-        font(
-            ui,
-            842.,
-            278.,
-            &shorten(&t.title, 10),
-            if t.title.chars().count() > 6 {
-                38.
-            } else {
-                59.
-            },
-            WHITE,
-            "serif",
-        );
-        label(ui, 848., 348., shorten(&t.artist, 20), 20., c);
-        if hit(ui, area(844., 326., 379., 46.)).clicked() {
-            self.app.artist = t.artist.clone();
-            self.app.go(Page::Artist)
-        }
-        for (i, k) in ["heart", "lyrics", "equalizer", "more"].iter().enumerate() {
-            if a.ib(
-                ui,
-                k,
-                (857. + 57. * i as f32, 403.),
-                22.,
-                if i == 0 && self.app.s.liked.contains(&t.id) {
-                    ACC
-                } else {
-                    c
-                },
-                ["喜欢", "歌词", "频谱 MV", "更多"][i],
-            ) {
-                match i {
-                    0 => self.app.like(&t.id),
-                    1 => self.app.show(Panel::Lyrics),
-                    2 => self.app.go(Page::Mv),
-                    _ => {
-                        self.app.target = t.id.clone();
-                        self.app.show(Panel::Menu)
-                    }
-                }
-            }
-        }
-        line(ui, 844., 441., 422., rgb(0x36474b));
-        bold(ui, 845., 477., "接下来播放", 17., WHITE);
-        if pill(
-            ui,
-            area(1147., 461., 114., 32.),
-            "查看队列",
-            Color32::from_white_alpha(15),
-            WHITE,
-        ) {
-            self.app.show(Panel::Queue)
-        }
-        let q = self.app.s.queue.clone();
-        let start = q.iter().position(|id| id == &t.id).map_or(0, |i| i + 1);
-        for (i, id) in q.iter().skip(start).take(3).enumerate() {
-            let y = 508. + i as f32 * 64.;
-            if let Some(song) = self.app.track(id) {
-                photo(ui, a.texture(song), area(845., y, 45., 45.), 6);
-                bold(ui, 907., y + 11., shorten(&song.title, 15), 15., WHITE);
-                label(ui, 907., y + 35., shorten(&song.artist, 18), 13., c);
-                label(ui, 1200., y + 24., timestamp(song.duration), 14., c);
-            }
-            if hit(ui, area(845., y, 415., 45.)).clicked() {
-                self.app.list(q.clone(), start + i)
-            }
-        }
-        if start >= q.len() {
-            label(ui, 845., 543., "没有更多歌曲", 15., c);
-        }
-        for (i, f) in self.app.audio.spectrum().iter().enumerate() {
-            let h = f.clamp(0., 1.) * 55. + 2.;
-            rect(
-                ui,
-                area(172. + i as f32 * 13.5, 734. - h, 5., h),
-                2,
-                rgb(0xe6c497),
-            )
-        }
-    }
-}
-
-impl View<'_> {
     fn list_page(&mut self) {
         let ui = &*self.ui;
         let a = self.art;
@@ -1323,6 +1339,9 @@ impl View<'_> {
             Page::Playlist if custom => {
                 let pl = &app.s.playlists[app.playlist];
                 (pl.name.clone(), pl.ids.clone())
+            }
+            Page::Playlist if app.playlist == DOUYIN_LIST => {
+                ("抖音热歌 · 中文精选".into(), online::douyin_ids())
             }
             Page::Playlist if mix < MIX.len() => (
                 PICKS[mix].1.into(),
@@ -1391,6 +1410,7 @@ impl View<'_> {
             Page::Recent => "最近收听",
             Page::Artist => "歌手",
             Page::Playlist if custom => "我的歌单",
+            Page::Playlist if app.playlist == DOUYIN_LIST => "抖音与 QQ 音乐热歌选辑   ·   2026.12",
             Page::Playlist => "编辑精选",
             Page::Search if app.filter == 1 => "在线目录",
             Page::Search => "曲库和目录",
@@ -1515,6 +1535,33 @@ impl View<'_> {
                         app.offset = 0
                     }
                 }
+            }
+            Page::Playlist if app.playlist == DOUYIN_LIST => {
+                let can_add = ids
+                    .iter()
+                    .any(|id| app.track(id).is_some_and(|t| t.catalog_only));
+                if pill(
+                    ui,
+                    area(570., 195., 152., 40.),
+                    if can_add {
+                        "全部加入音乐库"
+                    } else {
+                        "已加入音乐库"
+                    },
+                    p.raised,
+                    if can_add { p.ink } else { p.faint },
+                ) && can_add
+                {
+                    app.set_library_membership(&ids, true)
+                }
+                label(
+                    ui,
+                    755.,
+                    215.,
+                    "优先播放已导入的同版音频，在线可用性以平台授权为准",
+                    14.,
+                    p.faint,
+                );
             }
             Page::Playlist if custom => {
                 if pill(ui, area(570., 195., 94., 40.), "重命名", p.raised, p.ink) {

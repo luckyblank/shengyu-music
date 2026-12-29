@@ -28,6 +28,8 @@ pub struct Discovery {
     pub radio_tab: usize,
     pub report_tab: usize,
     pub mv_scene: usize,
+    pub playing_tab: usize,
+    pub sleeve_mode: bool,
     pub guesses: usize,
     pub album: String,
     pub basis: bool,

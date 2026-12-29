@@ -282,21 +282,53 @@ impl Art {
         let p = ui.painter();
         let center = pos2(x, y);
         p.circle_filled(center, r, rgb(0x0a0a0c));
-        for n in 0..(r / 2.) as usize {
-            let d = r - n as f32 * 2.;
-            p.circle_stroke(center, d, Stroke::new(0.7f32, rgb(0x303033)));
-        }
-        for a in [0.5, 3.64] {
-            for k in -24i32..24 {
-                let u = a + k as f32 * 0.024;
-                let v = Vec2::angled(u) * r;
-                p.line_segment(
-                    [center, center + v],
+        if r > 100. {
+            // A low-contrast, continuous reflection across the grooves.
+            let mut vinyl = Mesh::default();
+            vinyl.colored_vertex(center, rgb(0x15151a));
+            for n in 0..=192 {
+                let angle = std::f32::consts::TAU * n as f32 / 192.;
+                let light = (angle + 0.72).cos().powi(8) * 23. + (angle - 0.29).cos().powi(20) * 6.;
+                let grey = 17 + light.round() as u8;
+                vinyl.colored_vertex(
+                    center + Vec2::angled(angle) * (r - 1.5),
+                    Color32::from_rgb(grey, grey + 1, grey + 4),
+                );
+                if n > 0 {
+                    vinyl.add_triangle(0, n, n + 1)
+                }
+            }
+            p.add(vinyl);
+            for n in 0..(r * 0.18) as i32 {
+                let d = r - 6. - n as f32 * 2.2;
+                p.circle_stroke(
+                    center,
+                    d,
                     Stroke::new(
-                        r * 0.02,
-                        Color32::from_white_alpha(((24 - k.abs()) * 2) as u8),
+                        0.8f32,
+                        Color32::from_black_alpha(if n % 11 == 0 { 136 } else { 82 }),
                     ),
                 );
+            }
+            p.circle_stroke(center, r * 0.595, Stroke::new(2f32, rgb(0x09090b)));
+            p.circle_stroke(center, r * 0.574, Stroke::new(1f32, rgb(0x46454b)));
+        } else {
+            for n in 0..(r / 2.) as usize {
+                let d = r - n as f32 * 2.;
+                p.circle_stroke(center, d, Stroke::new(0.7f32, rgb(0x303033)));
+            }
+            for a in [0.5, 3.64] {
+                for k in -24i32..24 {
+                    let u = a + k as f32 * 0.024;
+                    let v = Vec2::angled(u) * r;
+                    p.line_segment(
+                        [center, center + v],
+                        Stroke::new(
+                            r * 0.02,
+                            Color32::from_white_alpha(((24 - k.abs()) * 2) as u8),
+                        ),
+                    );
+                }
             }
         }
         // A rotating circular texture keeps the stylus highlight stationary.

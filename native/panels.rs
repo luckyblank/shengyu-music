@@ -43,6 +43,11 @@ impl Music {
             .data(|data| data.get_temp::<bool>(Id::new("save-warning-dismissed")))
             .unwrap_or(false);
         let has_warning = warning.is_some() && !dismissed;
+        let window_id = if has_warning {
+            Id::new("save-warning")
+        } else {
+            Id::new(("music-panel", panel as u8))
+        };
         if panel != Panel::None || has_warning {
             let mut rect = ctx.screen_rect();
             if !has_warning
@@ -55,8 +60,12 @@ impl Music {
                 rect.min.y = center - 410.;
                 rect.max.y = center + 391.;
             }
-            Area::new(Id::new("music-overlay-scrim"))
-                .order(Order::Foreground)
+            // A click promotes an Area in egui's stacking order. Keep the
+            // active dialog directly above its scrim even across reopenings.
+            let scrim = LayerId::new(Order::Foreground, Id::new("music-overlay-scrim"));
+            ctx.set_sublayer(scrim, LayerId::new(scrim.order, window_id));
+            Area::new(scrim.id)
+                .order(scrim.order)
                 .fixed_pos(rect.min)
                 .movable(false)
                 .show(ctx, |ui| {
@@ -71,7 +80,7 @@ impl Music {
         if has_warning {
             let mut open = true;
             Window::new("存档读取失败")
-                .id(Id::new("save-warning"))
+                .id(window_id)
                 .order(Order::Foreground)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .default_width(490.0)
@@ -120,7 +129,7 @@ impl Music {
             };
             let mut open = true;
             let mut window = Window::new(RichText::new(title).strong().color(p.ink).size(19.))
-                .id(Id::new(("music-panel", panel as u8)))
+                .id(window_id)
                 .order(Order::Foreground)
                 .default_width(width)
                 .resizable(false)
