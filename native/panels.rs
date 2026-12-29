@@ -22,6 +22,14 @@ fn pending_playlist_track() -> Id {
 }
 
 impl Music {
+    pub(super) fn save_warning_open(&self, ctx: &Context) -> bool {
+        self.save_error.is_some()
+            && !ctx.data(|data| {
+                data.get_temp::<bool>(Id::new("save-warning-dismissed"))
+                    .unwrap_or(false)
+            })
+    }
+
     pub fn overlay(&mut self, ctx: &Context, art: &Art) {
         let p = Palette::new(self.s.light);
         let panel = self.panel;
@@ -39,10 +47,7 @@ impl Music {
                 .unwrap_or_default();
         }
         let warning = self.save_error.clone();
-        let dismissed = ctx
-            .data(|data| data.get_temp::<bool>(Id::new("save-warning-dismissed")))
-            .unwrap_or(false);
-        let has_warning = warning.is_some() && !dismissed;
+        let has_warning = self.save_warning_open(ctx);
         let window_id = if has_warning {
             Id::new("save-warning")
         } else {

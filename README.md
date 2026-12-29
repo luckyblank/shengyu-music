@@ -1,20 +1,20 @@
 <p align="center"><img src="resources/icon.png" width="72" height="72" alt=""></p>
 <h1 align="center">声屿音乐</h1>
 
-<p align="center">Windows 桌面音乐播放器　·　Rust 2.2.2</p>
+<p align="center">Windows 桌面音乐播放器　·　Rust 2.2.3</p>
 <p align="center">
   <a href="#快速开始">快速开始</a>　·
-  <a href="docs/screenshots/README.md">24 张实机截图</a>　·
+  <a href="docs/screenshots/README.md">26 张实机截图</a>　·
   <a href="https://github.com/luckyblank/shengyu-music/tree/feat/rust-desktop">Rust 源码</a>　·
   <a href="README.electron.md">Electron 版</a>
 </p>
 
 <picture>
-  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/fullscreen-light.png">
-  <img src="docs/screenshots/fullscreen-dark.png" width="100%" alt="声屿音乐全屏播放页，左侧黑胶唱片，右侧同步歌词，底部是全宽进度条和播放控件">
+  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/fullscreen-idle-light.png">
+  <img src="docs/screenshots/fullscreen-idle-dark.png" width="100%" alt="声屿音乐全屏播放页，左侧黑胶唱片，右侧同步歌词，控制栏和退出按钮已自动隐藏">
 </picture>
 
-<p align="center"><a href="docs/screenshots/fullscreen-light.png">晨海 · 明亮全屏</a>　 /　 <a href="docs/screenshots/fullscreen-dark.png">夜景 · 深色全屏</a></p>
+<p align="center"><a href="docs/screenshots/fullscreen-idle-light.png">晨海 · 明亮全屏</a>　 /　 <a href="docs/screenshots/fullscreen-idle-dark.png">夜景 · 深色全屏</a>　 /　 <a href="docs/screenshots/README.md#沉浸播放与迷你窗口">查看播放控件</a></p>
 
 把音乐文件拖进窗口，点左下角的唱片，就能一边听歌一边看同步歌词。想重听某一句，直接点那行歌词。把鼠标移到播放栏上沿，可以先预览时间，再点击或拖动进度条。
 
@@ -22,7 +22,7 @@
 
 当前分支是 Windows 原生版 `feat/rust-desktop`。
 
-已有安装包时，运行 `ShengyuMusic-Setup-2.2.2-x64.exe`，在「目标文件夹」中选择安装目录。使用便携版时直接打开 `shengyu.exe`。可执行文件由下方的构建脚本生成。
+已有安装包时，运行 `ShengyuMusic-Setup-2.2.3-x64.exe`，在「目标文件夹」中选择安装目录。向导按安装步骤同步更新进度条和百分比。使用便携版时直接打开 `shengyu.exe`。可执行文件由下方的构建脚本生成。
 
 在 Windows 上安装 Git、稳定版 Rust 和配套的 C++ 链接工具后，用 PowerShell 从源码启动。
 
@@ -43,13 +43,13 @@ cd shengyu-music-rust
 | **进度预览** | **听歌报告** |
 | [![明亮主题下的全宽进度条和时间预览](docs/screenshots/progress-light.png)](docs/screenshots/progress-light.png) | [![听歌报告中的收听时长与常听音乐人](docs/screenshots/report.png)](docs/screenshots/report.png) |
 
-[查看全部 24 张实机图](docs/screenshots/README.md)　·　[搜索音乐](docs/screenshots/README.md#搜索音乐)　·　[曲库与队列](docs/screenshots/README.md#曲库与播放队列)　·　[歌词与歌曲操作](docs/screenshots/README.md#歌词与歌曲操作)
+[查看全部 26 张实机图](docs/screenshots/README.md)　·　[搜索音乐](docs/screenshots/README.md#搜索音乐)　·　[曲库与队列](docs/screenshots/README.md#曲库与播放队列)　·　[歌词与歌曲操作](docs/screenshots/README.md#歌词与歌曲操作)
 
 截图来自 Windows 客户端，使用独立的演示曲库、搜索历史和听歌记录。
 
 ## Windows 安装与运行
 
-双击 `ShengyuMusic-Setup-2.2.2-x64.exe`，点击「下一步」，在「目标文件夹」中输入路径或点「浏览」换盘，例如 `D:\Apps\声屿音乐`。选择是否创建桌面和开始菜单快捷方式，然后点「安装」。默认安装在 `%LOCALAPPDATA%\Programs\Shengyu Music`，只为当前 Windows 用户注册。请使用自己的可写目录，避免和便携版混放。
+双击 `ShengyuMusic-Setup-2.2.3-x64.exe`，点击「下一步」，在「目标文件夹」中输入路径或点「浏览」换盘，例如 `D:\Apps\声屿音乐`。选择是否创建桌面和开始菜单快捷方式，然后点「安装」。默认安装在 `%LOCALAPPDATA%\Programs\Shengyu Music`，只为当前 Windows 用户注册。请使用自己的可写目录，避免和便携版混放。
 
 升级时先退出播放器，安装向导会沿用原目录。旧版安装程序创建并指向当前安装目录的桌面和开始菜单快捷方式会更名为「声屿音乐」。如有指向其他程序的同名快捷方式，安装程序会保留它。更换安装位置时，从 Windows「设置 → 应用」卸载后重新选择目录。个人曲库、播放记录、歌词和源文件会保留。
 
@@ -82,9 +82,10 @@ powershell.exe -NoProfile -File .\scripts\build-installer.ps1
 - 进度条横跨底部控制栏上沿。悬停预览目标时间和总时长，点击跳转，或拖动后松手完成定位。切歌或打开弹窗会取消未完成的拖动。直播不支持定位。
 - 在歌词区用滚轮、触控板或按住鼠标左键上下拖动，浏览时播放进度照常前进。悬停可查看时间，单击某句跳到对应位置。暂停时选句会保持暂停。点击「回到当前」，或移出歌词区约 5 秒，恢复自动跟随。
 - 点顶栏的太阳或月亮切换主题。明亮主题使用晨海背景，深色主题保留夜景。播放页、全屏、底部控制栏、弹窗和桌面歌词都会跟随主题。歌词颜色会根据背景调整显示亮度，保留你的原始选择。
-- 点右上角全屏图标或按 `F11` 铺满当前显示器，点左上角的双斜箭头退出全屏或按 `Esc` 返回。若有浮层，`Esc` 会先关浮层。点「词」可调校歌词和手动选版本，点频谱进入音乐可视化。歌曲菜单还可以制作海报和管理歌单。
+- 点右上角全屏图标或按 `F11` 铺满当前显示器。静置或切到其他窗口约 3 秒后，底栏和左上角的退出按钮会一起淡出，唱片和歌词保持原位。在窗口内移动鼠标即可唤出控件。点双斜箭头或按 `Esc` 退出全屏，有弹窗时 `Esc` 先关弹窗。
+- 点「词」可调校歌词和手动选版本，点频谱进入音乐可视化。歌曲菜单还可以制作海报和管理歌单。
 - 队列支持下一首播放、拖拽排序和清空。「设置」可调整五段均衡器、四种音效、交叉淡变、睡眠定时、私密收听、桌面歌词和歌词颜色。
-- Windows 版支持托盘、系统媒体控制、任务栏进度和缩略图按钮。播放器提供置顶迷你窗和独立桌面歌词。其他系统的桌面集成未经本轮验证。
+- Windows 版支持托盘、系统媒体控制、任务栏进度和缩略图按钮。缩略图里的「上一首」「播放 / 暂停」「下一首」图标跟随 Windows 系统主题切换颜色。播放器提供置顶迷你窗和独立桌面歌词。其他系统的桌面集成未经本轮验证。
 
 | 按键 | 操作 |
 | --- | --- |

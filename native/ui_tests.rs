@@ -9,6 +9,7 @@ struct Harness {
     padding: Vec2,
     commands: Vec<ViewportCommand>,
     fullscreen: bool,
+    focused: bool,
     now: f64,
     labels: Vec<(String, Pos2)>,
     surfaces: Vec<(Rect, Color32)>,
@@ -28,6 +29,7 @@ impl Harness {
             padding: Vec2::ZERO,
             commands: vec![],
             fullscreen: false,
+            focused: true,
             now: 0.,
             labels: vec![],
             surfaces: vec![],
@@ -38,6 +40,7 @@ impl Harness {
         self.now += 1. / 60.;
         let mut input = RawInput {
             time: Some(self.now),
+            focused: self.focused,
             screen_rect: Some(Rect::from_min_size(
                 Pos2::ZERO,
                 vec2(1440., 960.) + self.padding * 2.,
@@ -45,11 +48,9 @@ impl Harness {
             events,
             ..Default::default()
         };
-        input
-            .viewports
-            .get_mut(&ViewportId::ROOT)
-            .unwrap()
-            .fullscreen = Some(self.fullscreen);
+        let viewport = input.viewports.get_mut(&ViewportId::ROOT).unwrap();
+        viewport.fullscreen = Some(self.fullscreen);
+        viewport.focused = Some(self.focused);
         let out = self.ctx.run(input, |ctx| {
             draw_window(ctx, &mut self.app, &self.art, false);
             self.app.overlay(ctx, &self.art);
@@ -398,6 +399,158 @@ fn fullscreen_uses_the_whole_display_and_retains_controls() {
         .iter()
         .any(|cmd| matches!(cmd, ViewportCommand::Fullscreen(false))));
     assert_eq!(h.app.page, Page::Now);
+}
+
+#[test]
+fn fullscreen_fades_both_controls_without_moving_lyrics_and_wakes_on_motion() {
+    let mut h = Harness::new();
+    h.fullscreen = true;
+    h.padding = vec2(240., 60.);
+    h.timed_lyrics(0);
+    for light in [true, false] {
+        h.app.s.light = light;
+        h.app.discovery.sleeve_mode = light;
+        let pointer = pos2(635., 114.);
+        h.frame(vec![Event::PointerMoved(pointer)]);
+        h.settle();
+        let line = h.text_at("校准测试 08").unwrap();
+        let opaque = h.bar_alpha();
+        assert_eq!(opaque, 255);
+        let exit = h.exit_alpha();
+        assert!(exit > 0);
+        h.now += 2.75;
+        h.frame(vec![Event::PointerMoved(pointer)]);
+        assert!(h.bar_alpha() > 0 && h.bar_alpha() < opaque);
+        assert!(h.exit_alpha() > 0 && h.exit_alpha() < exit);
+        h.idle();
+        assert_eq!((h.bar_alpha(), h.exit_alpha()), (0, 0));
+        assert_eq!(h.text_at("校准测试 08"), Some(line));
+        assert!(h.text_at("词").is_none());
+        assert!(!h
+            .surfaces
+            .iter()
+            .any(|(r, _)| r.width() >= 1919. && r.height() <= 9.));
+        h.frame(vec![Event::PointerMoved(pointer)]);
+        assert_eq!(h.bar_alpha(), 0, "unchanged coordinates are not activity");
+        h.frame(vec![Event::PointerMoved(pointer + vec2(1., 0.))]);
+        assert_eq!((h.bar_alpha(), h.exit_alpha()), (opaque, exit));
+        let muted = h.app.s.muted;
+        h.idle();
+        h.click(1591., 1036.);
+        assert_ne!(
+            h.app.s.muted, muted,
+            "first click after moving back should work"
+        );
+        h.idle();
+        h.commands.clear();
+        h.click(60., 37.);
+        assert!(h
+            .commands
+            .iter()
+            .any(|c| matches!(c, ViewportCommand::Fullscreen(false))));
+    }
+}
+
+impl Harness {
+    fn idle(&mut self) {
+        self.now += 4.;
+        self.frame(vec![]);
+    }
+    fn bar_alpha(&self) -> u8 {
+        self.surfaces
+            .iter()
+            .find(|(r, _)| {
+                (r.height() - views::PLAYER_HEIGHT).abs() < 1.
+                    && (r.width() - self.ctx.screen_rect().width()).abs() < 1.
+            })
+            .map_or(0, |(_, color)| color.a())
+    }
+    fn exit_alpha(&self) -> u8 {
+        self.surfaces
+            .iter()
+            .find(|(r, _)| {
+                (r.center() - pos2(60., 37.)).length() < 1. && (r.width() - 40.).abs() < 1.
+            })
+            .map_or(0, |(_, color)| color.a())
+    }
+}
+
+#[test]
+fn fullscreen_loses_focus_without_waking_and_leaving_fullscreen_restores_the_bar() {
+    let mut h = Harness::new();
+    h.app.go(Page::Now);
+    h.fullscreen = true;
+    h.settle();
+    let pointer = pos2(1111., 916.);
+    h.frame(vec![Event::PointerMoved(pointer)]);
+    h.focused = false;
+    h.frame(vec![]);
+    h.idle();
+    assert_eq!((h.bar_alpha(), h.exit_alpha()), (0, 0));
+    assert_eq!(h.cursor, CursorIcon::Default);
+    h.focused = true;
+    h.frame(vec![Event::PointerGone]);
+    assert_eq!(h.bar_alpha(), 0);
+    h.frame(vec![Event::PointerMoved(pointer)]);
+    assert_eq!(h.bar_alpha(), 255);
+    h.frame(vec![Event::PointerGone]);
+    h.idle();
+    assert_eq!(h.exit_alpha(), 0);
+    h.frame(vec![Event::PointerMoved(pos2(-1., 23.))]);
+    assert_eq!(h.bar_alpha(), 0, "motion outside the viewport");
+    h.fullscreen = false;
+    h.frame(vec![]);
+    h.idle();
+    assert_eq!(h.bar_alpha(), 255);
+    h.fullscreen = true;
+    h.frame(vec![]);
+    assert!(
+        h.exit_alpha() > 0,
+        "entering fullscreen starts a new timeout"
+    );
+    h.app.go(Page::Mv);
+    h.idle();
+    assert_eq!(h.bar_alpha(), 0);
+    h.frame(vec![Event::PointerMoved(pos2(390., 427.))]);
+    assert_eq!(h.bar_alpha(), 255);
+    h.app.go(Page::Library);
+    h.frame(vec![]);
+    h.idle();
+    assert_eq!(h.bar_alpha(), 255, "library controls stay available");
+}
+
+#[test]
+fn fullscreen_keeps_controls_for_drags_and_popups_and_restarts_idle_afterwards() {
+    let mut h = Harness::new();
+    h.app.go(Page::Now);
+    h.fullscreen = true;
+    h.seek_fixture();
+    h.seek_pointer(pos2(360., 872.), true);
+    h.frame(vec![Event::PointerMoved(pos2(1080., 860.))]);
+    h.idle();
+    assert_eq!(h.bar_alpha(), 255);
+    assert_eq!(h.app.position(), 60.);
+    h.seek_pointer(pos2(1080., 860.), false);
+    assert!((h.app.position() - 180.).abs() < 0.5);
+    h.idle();
+    assert_eq!(h.bar_alpha(), 0);
+    h.frame(vec![Event::PointerMoved(pos2(1145., 916.))]);
+    h.seek_pointer(pos2(1145., 916.), true);
+    h.idle();
+    assert_eq!(h.bar_alpha(), 255);
+    h.seek_pointer(pos2(1200., 916.), false);
+    assert!((h.app.s.volume - 67. / 85.).abs() < 0.02);
+    h.idle();
+    assert_eq!(h.bar_alpha(), 0);
+    h.app.show(Panel::Queue);
+    h.settle();
+    h.idle();
+    assert_eq!(h.bar_alpha(), 255);
+    h.app.panel = Panel::None;
+    h.frame(vec![]);
+    assert_eq!(h.bar_alpha(), 255);
+    h.idle();
+    assert_eq!(h.bar_alpha(), 0);
 }
 
 #[test]

@@ -98,7 +98,7 @@ function Invoke-ShengyuScreen([string]$Screen, [switch]$ImportAudio) {
             # relative positions so the same checks work in F11 and at high DPI.
             $light = $Screen.StartsWith('light')
             $mode = $Screen -replace '^light',''
-            if ($mode -in @('now','fullscreen','sleeve','browse','progress','mv')) {
+            if ($mode -in @('now','fullscreen','wake','sleeve','browse','progress','mv')) {
                 foreach ($point in @(@(0.12, 0.15),@(0.83, 0.982))) {
                     $pixel = $frame.GetPixel([int]($frame.Width * $point[0]),[int]($frame.Height * $point[1]))
                     if (($light -and $pixel.GetBrightness() -lt 0.68) -or
@@ -119,6 +119,48 @@ function Invoke-ShengyuScreen([string]$Screen, [switch]$ImportAudio) {
         }
     } finally {
         Close-SmokeProcess $process
+    }
+}
+
+function Test-FullscreenControls([string]$Theme) {
+    # Compare the same stationary player before idle, after the timeout, and
+    # after pointer motion. Check both controls, independently of theme colors.
+    $frames = @()
+    try {
+        foreach ($mode in @('fullscreen','idle','wake')) {
+            $frames += [Drawing.Bitmap]::FromFile((Join-Path $run "$Theme$mode.png"))
+        }
+        $active, $idle, $wake = $frames
+        $width = $active.Width
+        $height = $active.Height
+        foreach ($frame in $frames) {
+            if ($frame.Width -ne $width -or $frame.Height -ne $height) {
+                throw 'Fullscreen dimensions changed during idle'
+            }
+        }
+        # The exit icon is in the top left. The play button is centered.
+        foreach ($box in @(@(0,0,0.14,0.14),@(0.46,0.87,0.54,1))) {
+            $hidden = 0
+            $restored = 0
+            for ($y = [int]($height*$box[1]); $y -lt $height*$box[3]; $y += 2) {
+                for ($x = [int]($width*$box[0]); $x -lt $width*$box[2]; $x += 2) {
+                    $a = $active.GetPixel($x,$y).GetBrightness()
+                    $b = $idle.GetPixel($x,$y).GetBrightness()
+                    if ([Math]::Abs($a - $b) -gt 0.15) {
+                        $hidden++
+                        if ([Math]::Abs($a - $wake.GetPixel($x,$y).GetBrightness()) -lt 0.05) {
+                            $restored++
+                        }
+                    }
+                }
+            }
+            if ($hidden -lt 5 -or $restored -lt 0.95*$hidden) {
+                throw "$Theme fullscreen controls did not hide and return at $box ($hidden hidden, $restored restored)"
+            }
+        }
+        Write-Host "PASS ${Theme}fullscreen exit button and transport hide together and return on pointer motion"
+    } finally {
+        foreach ($frame in $frames) { $frame.Dispose() }
     }
 }
 
@@ -155,6 +197,7 @@ function Test-ShengyuWindow([IntPtr]$Window) {
     Start-Sleep -Milliseconds 300
     [ShengyuSmokeWindow]::Key($Window,0x7a) # F11
     Wait-ShengyuWindow $Window $display 1 $false
+    Start-Sleep -Milliseconds 3500 # Escape must also work after the controls fade out.
     [ShengyuSmokeWindow]::Key($Window,0x1b) # Escape
     Wait-ShengyuWindow $Window $original 2 $false
     Write-Host "PASS F11 filled monitor $display and Escape restored $original"
@@ -302,13 +345,17 @@ try {
     if (!(Test-FixtureSaved $profileRoot)) { throw 'Unicode audio and sidecar import failed' }
     $screens = @('home','now')
     if ($AllScreens) {
-        $screens += @('fullscreen','sleeve','mini','browse','progress','douyin','daily','dailysongs','stories','latest','report','radio','settings','charts',
+        $screens += @('fullscreen','idle','wake','sleeve','mini','browse','progress','douyin','daily','dailysongs','stories','latest','report','radio','settings','charts',
             'time','favorites','search','searchbox','versions','lyrics','queue','menu','poster',
-            'eq','mv','artist','album','new','metadata','light','lightnow','lightfullscreen','lightsleeve',
+            'eq','mv','artist','album','new','metadata','light','lightnow','lightfullscreen','lightidle','lightwake','lightsleeve',
             'lightmini','lightbrowse','lightprogress','lightversions','lightlyrics','lightqueue','lightmenu','lightposter',
             'lighteq','lightmv','lightsearchbox','lightnew','lightmetadata','lightsettings')
     }
     foreach ($screen in $screens) { Invoke-ShengyuScreen $screen }
+    if ($AllScreens) {
+        Test-FullscreenControls ''
+        Test-FullscreenControls 'light'
+    }
     if (!(Test-FixtureSaved $profileRoot)) { throw 'Restart did not retain the imported track' }
     Write-Host 'PASS local track and LRC survived restart'
     if ($SingleInstance) { Test-ShengyuInstance }

@@ -10,6 +10,7 @@ AllowRootDirInstall false
 !include "x64.nsh"
 !include "Win\COM.nsh"
 !include "FileFunc.nsh"
+!include "WinMessages.nsh"
 !ifndef APP_VERSION
     !error "Use scripts\build-installer.ps1 to build the installer"
 !endif
@@ -47,6 +48,7 @@ VIAddVersionKey /LANG=2052 "CompanyName" "声屿音乐"
 !insertmacro MUI_PAGE_DIRECTORY
 !define MUI_COMPONENTSPAGE_TEXT_TOP "选择希望创建的快捷方式。稍后也可以从安装目录直接启动播放器。"
 !insertmacro MUI_PAGE_COMPONENTS
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW ShowInstallProgress
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_TITLE "声屿音乐已安装"
 !define MUI_FINISHPAGE_TEXT "已完成安装。打开“发现音乐”可以浏览抖音热歌中文精选，按 F11 可切换全屏。"
@@ -60,6 +62,79 @@ SetFont /LANG=${LANG_SIMPCHINESE} "Microsoft YaHei UI" 9
 
 Var Previous
 Var NoLinks
+Var InstallProgressBar
+Var InstallProgressText
+
+; NSIS's stock bar counts script instructions, while its extraction status
+; reports the current file. Give the visible bar and number one shared value.
+; Keep the engine's controls hidden so its automatic updates cannot overwrite
+; a completed stage, including when a shortcut section is not selected.
+!macro InstallProgress Percent Status
+  ${If} $InstallProgressBar P<> 0
+  ${AndIf} $InstallProgressText P<> 0
+    SendMessage $mui.InstFilesPage ${WM_SETREDRAW} 0 0
+    SendMessage $InstallProgressBar ${PBM_SETPOS} ${Percent} 0
+    SendMessage $InstallProgressText ${WM_SETTEXT} 0 "STR:${Status} ${Percent}%"
+    SendMessage $mui.InstFilesPage ${WM_SETREDRAW} 1 0
+    System::Call 'user32::RedrawWindow(p $mui.InstFilesPage, p 0, p 0, i 0x185)'
+  ${EndIf}
+!macroend
+
+; Reuse the original control rectangles and fonts at any Windows DPI. These
+; are native child controls, not an extra page, timer or script callback.
+!macro CreateProgressControl Original Class Style Id Result
+  System::Call '*(i 0, i 0, i 0, i 0) p.r0'
+  System::Call 'user32::GetWindowRect(p ${Original}, p r0)'
+  System::Call 'user32::MapWindowPoints(p 0, p $mui.InstFilesPage, p r0, i 2)'
+  System::Call '*$0(i.r1, i.r2, i.r3, i.r4)'
+  System::Free $0
+  IntOp $3 $3 - $1
+  IntOp $4 $4 - $2
+  System::Call 'user32::CreateWindowExW(i 0, w "${Class}", w "", i ${Style}, i r1, i r2, i r3, i r4, p $mui.InstFilesPage, p ${Id}, p 0, p 0) p.s'
+  Pop ${Result}
+  SendMessage ${Original} ${WM_GETFONT} 0 0 $5
+  SendMessage ${Result} ${WM_SETFONT} $5 1
+!macroend
+
+Function ShowInstallProgress
+  Push $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  StrCpy $InstallProgressBar 0
+  StrCpy $InstallProgressText 0
+  !insertmacro CreateProgressControl $mui.InstFilesPage.ProgressBar "msctls_progress32" 0x50000001 1204 $InstallProgressBar
+  !insertmacro CreateProgressControl $mui.InstFilesPage.Text "STATIC" 0x50000080 1206 $InstallProgressText
+  ${If} $InstallProgressBar P<> 0
+  ${AndIf} $InstallProgressText P<> 0
+    ShowWindow $mui.InstFilesPage.ProgressBar ${SW_HIDE}
+    ShowWindow $mui.InstFilesPage.Text ${SW_HIDE}
+    ; The themed Windows bar eases toward its target after PBM_SETPOS. Use
+    ; immediate smooth filling so the painted length matches the shown number.
+    System::Call 'uxtheme::SetWindowTheme(p $InstallProgressBar, w "", w "")'
+    SendMessage $InstallProgressBar ${PBM_SETRANGE32} 0 100
+    SendMessage $InstallProgressBar ${PBM_SETBARCOLOR} 0 0x385DFF
+    SendMessage $InstallProgressBar ${PBM_SETBKCOLOR} 0 0xEAE7E5
+    !insertmacro InstallProgress 0 "准备安装"
+  ${Else}
+    ; If Windows cannot create either child, retain a usable native page
+    ; without a second, unrelated percentage in its status text.
+    System::Call 'user32::DestroyWindow(p $InstallProgressBar)'
+    System::Call 'user32::DestroyWindow(p $InstallProgressText)'
+    StrCpy $InstallProgressBar 0
+    StrCpy $InstallProgressText 0
+    SendMessage $mui.InstFilesPage.Text ${WM_SETTEXT} 0 "STR:正在安装声屿音乐"
+  ${EndIf}
+  SetDetailsPrint listonly
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
+FunctionEnd
 
 Function .onInit
   ${IfNot} ${RunningX64}
@@ -152,9 +227,10 @@ FunctionEnd
   ${EndIf}
 !macroend
 
-!macro AddShortcut Folder Flag
+!macro AddShortcut Folder Flag Percent Status
   ${If} $NoLinks != "yes"
   ${AndIfNot} ${FileExists} "${Folder}\${SHORTCUT}"
+    !insertmacro InstallProgress ${Percent} "${Status}"
     ClearErrors
     CreateShortcut "${Folder}\${SHORTCUT}" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\shengyu.ico"
     ${IfNot} ${Errors}
@@ -182,6 +258,7 @@ FunctionEnd
 Section "声屿音乐主程序" Core
   SectionIn RO
   Call CheckDirectory
+  !insertmacro InstallProgress 5 "检查安装目录"
   ClearErrors
   SetOutPath "$INSTDIR"
   IfErrors writeFailed
@@ -202,13 +279,21 @@ Section "声屿音乐主程序" Core
     opened:
       FileClose $0
   copyFiles:
+  !insertmacro InstallProgress 10 "安装主程序"
   ClearErrors
   File "/oname=${APP_EXE}" "${APP_FILE}"
+  IfErrors writeFailed
+  !insertmacro InstallProgress 75 "安装应用图标"
+  ClearErrors
   File /oname=shengyu.ico "..\build\icon.ico"
   IfErrors writeFailed
+  !insertmacro InstallProgress 80 "创建卸载程序"
+  ClearErrors
   WriteUninstaller "$INSTDIR\${UNINSTALLER}"
   IfErrors writeFailed
 
+  !insertmacro InstallProgress 85 "登记应用信息"
+  ClearErrors
   WriteRegStr HKCU "${APP_KEY}" "DisplayName" "${APP_NAME}"
   WriteRegStr HKCU "${APP_KEY}" "DisplayVersion" "${APP_VERSION}"
   WriteRegStr HKCU "${APP_KEY}" "Publisher" "${APP_NAME}"
@@ -221,6 +306,7 @@ Section "声屿音乐主程序" Core
   WriteRegDWORD HKCU "${APP_KEY}" "NoRepair" 1
   WriteRegDWORD HKCU "${APP_KEY}" "EstimatedSize" ${SIZE_KB}
   IfErrors writeFailed
+  !insertmacro InstallProgress 92 "检查快捷方式"
   ${If} $Previous == $INSTDIR
     !insertmacro UpgradeShortcut "$SMPROGRAMS" "StartLink"
     !insertmacro UpgradeShortcut "$DESKTOP" "DesktopLink"
@@ -239,11 +325,23 @@ Section "声屿音乐主程序" Core
 SectionEnd
 
 Section "开始菜单快捷方式" StartLink
-  !insertmacro AddShortcut "$SMPROGRAMS" "StartLink"
+  !insertmacro AddShortcut "$SMPROGRAMS" "StartLink" 96 "创建开始菜单快捷方式"
 SectionEnd
 
 Section "桌面快捷方式" DesktopLink
-  !insertmacro AddShortcut "$DESKTOP" "DesktopLink"
+  !insertmacro AddShortcut "$DESKTOP" "DesktopLink" 98 "创建桌面快捷方式"
+SectionEnd
+
+; Always selected, even with /NoShortcuts or both optional sections disabled.
+; Any directory, lock or write failure aborts before this successful endpoint.
+Section "-完成安装"
+  SectionIn RO
+  !insertmacro InstallProgress 100 "安装完成"
+  ; MUI immediately leaves this page on success. Keep the completed frame
+  ; visible briefly, without delaying silent installs or simulating progress.
+  ${If} $InstallProgressBar P<> 0
+    Sleep 220
+  ${EndIf}
 SectionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN

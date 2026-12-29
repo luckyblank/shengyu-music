@@ -34,12 +34,15 @@ impl Desktop {
 #[cfg(target_os = "windows")]
 pub use platform::{wake, Desktop};
 
+#[cfg(target_os = "windows")]
+mod toolbar;
+
 #[cfg(not(target_os = "windows"))]
 pub fn wake(_hwnd: isize, _pid: u32) {}
 
 #[cfg(target_os = "windows")]
 mod platform {
-    use super::Action;
+    use super::{toolbar::ToolbarIcons, Action};
     use std::{
         collections::VecDeque,
         mem::size_of,
@@ -78,8 +81,9 @@ mod platform {
                     DestroyMenu, GetCursorPos, LoadIconW, PostMessageW, RegisterWindowMessageW,
                     SetForegroundWindow, TrackPopupMenu, HICON, IDI_APPLICATION, LR_DEFAULTCOLOR,
                     MF_SEPARATOR, MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP,
-                    WM_APPCOMMAND, WM_COMMAND, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_NCDESTROY,
-                    WM_NULL, WM_RBUTTONUP,
+                    WM_APPCOMMAND, WM_COMMAND, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED,
+                    WM_LBUTTONDBLCLK, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE,
+                    WM_SYSCOLORCHANGE, WM_THEMECHANGED,
                 },
             },
         },
@@ -120,6 +124,7 @@ mod platform {
         playing: AtomicBool,
         commands: Mutex<VecDeque<Action>>,
         taskbar_created: AtomicBool,
+        shell_theme_changed: AtomicBool,
         taskbar_message: u32,
         explorer_message: u32,
         tray_created: AtomicBool,
@@ -159,7 +164,7 @@ mod platform {
         controls_token: Option<EventRegistrationToken>,
         tray_icon: HICON,
         owns_tray_icon: bool,
-        button_icons: [HICON; 4],
+        button_icons: ToolbarIcons,
         subclass_installed: bool,
         has_tray: bool,
         toolbar_installed: bool,
@@ -278,6 +283,7 @@ mod platform {
                     playing: AtomicBool::new(false),
                     commands: Mutex::new(VecDeque::new()),
                     taskbar_created: AtomicBool::new(false),
+                    shell_theme_changed: AtomicBool::new(false),
                     taskbar_message: RegisterWindowMessageW(w!("TaskbarButtonCreated")),
                     explorer_message: RegisterWindowMessageW(w!("TaskbarCreated")),
                     tray_created: AtomicBool::new(false),
@@ -308,7 +314,7 @@ mod platform {
                     controls_token,
                     tray_icon,
                     owns_tray_icon,
-                    button_icons: [glyph_icon(0), glyph_icon(1), glyph_icon(2), glyph_icon(3)],
+                    button_icons: ToolbarIcons::new(),
                     subclass_installed,
                     has_tray: false,
                     toolbar_installed: false,
@@ -339,10 +345,17 @@ mod platform {
                 if self.shared.tray_created.swap(false, Ordering::Relaxed) {
                     self.add_tray();
                 }
-                if self.shared.taskbar_created.swap(false, Ordering::Relaxed) {
+                let created = self.shared.taskbar_created.swap(false, Ordering::Relaxed);
+                let theme_changed = self
+                    .shared
+                    .shell_theme_changed
+                    .swap(false, Ordering::Relaxed);
+                if created {
                     self.toolbar_installed = false;
-                    self.add_toolbar();
                     self.progress = None;
+                }
+                if created || theme_changed {
+                    self.refresh_toolbar();
                 }
             }
             self.shared
@@ -509,13 +522,34 @@ mod platform {
                 let mut button = THUMBBUTTON {
                     dwMask: THB_ICON | THB_TOOLTIP | THB_FLAGS,
                     iId: id,
-                    hIcon: self.button_icons[icon],
+                    hIcon: self.button_icons.handles[icon],
                     dwFlags: if hide { THBF_HIDDEN } else { THBF_ENABLED },
                     ..Default::default()
                 };
                 wide_copy(&mut button.szTip, tip);
                 button
             })
+        }
+
+        unsafe fn refresh_toolbar(&mut self) {
+            let hwnd = self.shared.hwnd.load(Ordering::Relaxed);
+            if hwnd == 0 {
+                return;
+            }
+            if let Some(icons) = self.button_icons.for_changed_theme() {
+                // The shell may still be using the original set during update.
+                let previous = std::mem::replace(&mut self.button_icons, icons);
+                if let Some(taskbar) = &self.taskbar {
+                    if self.toolbar_installed
+                        && taskbar
+                            .ThumbBarUpdateButtons(window(hwnd), &self.buttons(false))
+                            .is_err()
+                    {
+                        self.button_icons = previous;
+                    }
+                }
+            }
+            self.add_toolbar();
         }
 
         unsafe fn add_toolbar(&mut self) {
@@ -556,11 +590,6 @@ mod platform {
                 self.taskbar = None;
                 if self.owns_tray_icon {
                     let _ = DestroyIcon(self.tray_icon);
-                }
-                for icon in self.button_icons {
-                    if !icon.0.is_null() {
-                        let _ = DestroyIcon(icon);
-                    }
                 }
                 if self.runtime_initialized {
                     RoUninitialize();
@@ -661,6 +690,18 @@ mod platform {
         }
     }
 
+    fn thumbnail_action(wparam: WPARAM) -> Option<Action> {
+        if (wparam.0 >> 16) & 0xffff != THBN_CLICKED {
+            return None;
+        }
+        match (wparam.0 & 0xffff) as u32 {
+            PREVIOUS_ID => Some(Action::Previous),
+            TOGGLE_ID => Some(Action::Toggle),
+            NEXT_ID => Some(Action::Next),
+            _ => None,
+        }
+    }
+
     unsafe extern "system" fn subclass(
         hwnd: HWND,
         message: u32,
@@ -672,6 +713,15 @@ mod platform {
         let shared = &*(reference as *const Shared);
         if shared.taskbar_message != 0 && message == shared.taskbar_message {
             shared.taskbar_created.store(true, Ordering::Relaxed);
+        } else if matches!(
+            message,
+            WM_SETTINGCHANGE
+                | WM_THEMECHANGED
+                | WM_SYSCOLORCHANGE
+                | WM_DPICHANGED
+                | WM_DISPLAYCHANGE
+        ) {
+            shared.shell_theme_changed.store(true, Ordering::Relaxed);
         } else if shared.explorer_message != 0 && message == shared.explorer_message {
             shared.tray_created.store(true, Ordering::Relaxed);
         } else if message == windows::Win32::UI::WindowsAndMessaging::WM_CLOSE
@@ -709,14 +759,8 @@ mod platform {
                 _ => {}
             }
             return LRESULT(0);
-        } else if message == WM_COMMAND && (wparam.0 >> 16) & 0xffff == THBN_CLICKED {
-            let action = match (wparam.0 & 0xffff) as u32 {
-                PREVIOUS_ID => Some(Action::Previous),
-                TOGGLE_ID => Some(Action::Toggle),
-                NEXT_ID => Some(Action::Next),
-                _ => None,
-            };
-            if let Some(action) = action {
+        } else if message == WM_COMMAND {
+            if let Some(action) = thumbnail_action(wparam) {
                 shared.push(action);
                 return LRESULT(0);
             }
@@ -885,35 +929,37 @@ mod platform {
         CreateIconFromResourceEx(data, true, 0x0003_0000, 32, 32, LR_DEFAULTCOLOR).ok()
     }
 
-    // Own small white transport glyphs. These native icons do not depend on fonts.
-    unsafe fn glyph_icon(shape: usize) -> HICON {
-        let mut dib = vec![0_u8; 40 + 32 * 32 * 4 + 32 * 4];
-        dib[0..4].copy_from_slice(&40_u32.to_le_bytes());
-        dib[4..8].copy_from_slice(&32_i32.to_le_bytes());
-        dib[8..12].copy_from_slice(&64_i32.to_le_bytes());
-        dib[12..14].copy_from_slice(&1_u16.to_le_bytes());
-        dib[14..16].copy_from_slice(&32_u16.to_le_bytes());
-        for y in 0..32_i32 {
-            for x in 0..32_i32 {
-                let filled = match shape {
-                    0 => {
-                        (7..=10).contains(&x) && (7..=24).contains(&y)
-                            || (12..=24).contains(&x) && (y - 16).abs() <= (x - 11) * 2 / 3
-                    }
-                    1 => (10..=24).contains(&x) && (y - 16).abs() <= (24 - x) * 2 / 3,
-                    2 => ((8..=12).contains(&x) || (19..=23).contains(&x)) && (7..=24).contains(&y),
-                    _ => {
-                        (21..=24).contains(&x) && (7..=24).contains(&y)
-                            || (7..=19).contains(&x) && (y - 16).abs() <= (20 - x) * 2 / 3
-                    }
-                };
-                if filled {
-                    let offset = 40 + ((31 - y) * 32 + x) as usize * 4;
-                    dib[offset..offset + 4].fill(255);
-                }
+    #[test]
+    fn toolbar_tracks_playback_and_accepts_only_thumbnail_commands() {
+        // No application window or media session is attached to this instance.
+        let mut desktop = Desktop::new(0);
+        let icons = desktop.button_icons.handles;
+        for playing in [false, true] {
+            desktop.playing = Some(playing);
+            let buttons = desktop.buttons(false);
+            for (button, action, icon) in [
+                (buttons[0], Action::Previous, icons[0]),
+                (
+                    buttons[1],
+                    Action::Toggle,
+                    icons[if playing { 2 } else { 1 }],
+                ),
+                (buttons[2], Action::Next, icons[3]),
+            ] {
+                let id = button.iId as usize;
+                let handle = button.hIcon;
+                assert!(!handle.0.is_null());
+                assert_eq!(handle, icon);
+                assert_eq!(thumbnail_action(WPARAM(0x1800_0000 | id)), Some(action));
+                assert_eq!(thumbnail_action(WPARAM(id)), None);
             }
+            let tip = buttons[1].szTip;
+            let text = String::from_utf16_lossy(&tip);
+            assert_eq!(
+                text.trim_end_matches('\0'),
+                if playing { "暂停" } else { "播放" }
+            );
         }
-        CreateIconFromResourceEx(&dib, true, 0x0003_0000, 32, 32, LR_DEFAULTCOLOR)
-            .unwrap_or_default()
+        assert_eq!(thumbnail_action(WPARAM(0x1800_ffff)), None);
     }
 }

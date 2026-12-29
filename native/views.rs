@@ -112,7 +112,7 @@ pub(super) fn window_buttons(ui: &Ui, art: &Art, y: f32, col: Color32) {
 }
 
 impl View<'_> {
-    pub fn draw(&mut self, hide: &mut bool) {
+    pub fn draw(&mut self, hide: &mut bool, controls_opacity: f32) {
         let p = self.p;
         match self.app.page {
             Page::Mv => {
@@ -133,6 +133,20 @@ impl View<'_> {
                 let height = bounds.height();
                 let dx = (width - 1440.) * 0.5;
                 let dy = (height - 960.) * 0.5;
+                let at = self.app.lyric_time();
+                if let Some(n) = self.app.lyrics.current(at) {
+                    let lyric = &self.app.lyrics[n].1;
+                    let r = area(220. + dx, 761. + dy, 1000., 64.);
+                    middle(ui, r, &shorten(lyric, 40), 25., p.ink);
+                    if hit(ui, r).clicked() {
+                        self.app.show(Panel::Lyrics)
+                    }
+                }
+                if controls_opacity <= 0. {
+                    return;
+                }
+                self.ui.multiply_opacity(controls_opacity);
+                let ui = &*self.ui;
                 window_grip(ui, area(660., 17., width - 811., 53.), true);
                 for (i, title) in effects::SCENES.iter().enumerate() {
                     let active = scene == i;
@@ -148,15 +162,6 @@ impl View<'_> {
                         if active { p.ink } else { p.grey },
                     ) {
                         self.app.discovery.mv_scene = i;
-                    }
-                }
-                let at = self.app.lyric_time();
-                if let Some(n) = self.app.lyrics.current(at) {
-                    let lyric = &self.app.lyrics[n].1;
-                    let r = area(220. + dx, 761. + dy, 1000., 64.);
-                    middle(ui, r, &shorten(lyric, 40), 25., p.ink);
-                    if hit(ui, r).clicked() {
-                        self.app.show(Panel::Lyrics)
                     }
                 }
                 if self.art.ib(
@@ -194,7 +199,7 @@ impl View<'_> {
                     self.app.back()
                 }
             }
-            Page::Now => self.now(),
+            Page::Now => self.now(controls_opacity),
             _ => {
                 self.sidebar();
                 match self.app.page {

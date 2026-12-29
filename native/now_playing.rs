@@ -2,11 +2,75 @@
 use crate::{
     art::*,
     effects, fullscreen,
-    model::{Page, Panel},
+    model::{Music, Page, Panel},
     toggle_fullscreen,
-    views::{window_buttons, window_grip, View},
+    views::{window_buttons, window_grip, View, PLAYER_HEIGHT},
 };
 use eframe::egui::*;
+use std::time::Duration;
+
+const IDLE_SECONDS: f64 = 3.;
+const FADE_SECONDS: f64 = 0.22;
+
+#[derive(Clone, Copy)]
+struct FullscreenControls {
+    active_at: f64,
+    pointer: Option<Pos2>,
+    focused: bool,
+}
+
+/// The transport and exit button share one clock. Playback ticks, lyric
+/// scrolling and a stationary pointer must not keep the controls awake.
+pub(super) fn controls_opacity(ctx: &Context, app: &Music, compact: bool) -> f32 {
+    let id = Id::new("fullscreen-controls");
+    if compact
+        || !fullscreen(ctx)
+        || !matches!(app.page, Page::Now | Page::Mv)
+        || app.panel != Panel::None
+        || app.save_warning_open(ctx)
+    {
+        ctx.data_mut(|data| data.remove::<FullscreenControls>(id));
+        return 1.;
+    }
+    let (now, pos, focused, interacting) = ctx.input(|i| {
+        let pos = i
+            .pointer
+            .hover_pos()
+            .filter(|pos| i.screen_rect().contains(*pos));
+        let interacting = (i.focused && i.pointer.any_down())
+            || (pos.is_some()
+                && (i.pointer.any_pressed()
+                    || i.pointer.any_released()
+                    || i.raw_scroll_delta != Vec2::ZERO));
+        (i.time, pos, i.focused, interacting)
+    });
+    let elapsed = ctx.data_mut(|data| {
+        let state = data.get_temp_mut_or_insert_with(id, || FullscreenControls {
+            active_at: now,
+            pointer: pos,
+            focused,
+        });
+        let moved_inside = pos.is_some() && state.pointer != pos;
+        let left = (state.focused && !focused) || (state.pointer.is_some() && pos.is_none());
+        // Leaving the window starts the grace period, but never wakes a
+        // control that has already begun to disappear.
+        if interacting || moved_inside || (left && now - state.active_at < IDLE_SECONDS) {
+            state.active_at = now;
+        }
+        state.pointer = pos;
+        state.focused = focused;
+        now - state.active_at
+    });
+    if elapsed < IDLE_SECONDS {
+        ctx.request_repaint_after(Duration::from_secs_f64(IDLE_SECONDS - elapsed));
+        return 1.;
+    }
+    let t = ((elapsed - IDLE_SECONDS) / FADE_SECONDS).min(1.) as f32;
+    if t < 1. {
+        ctx.request_repaint();
+    }
+    1. - t * t * (3. - 2. * t)
+}
 
 pub(super) fn fullscreen_button(ui: &Ui, art: &Art, center: Pos2, palette: Palette) {
     let exit = fullscreen(ui.ctx());
@@ -84,7 +148,7 @@ fn column_width(width: f32) -> f32 {
 
 impl Scene {
     fn new(bounds: Rect, palette: Palette) -> Self {
-        let surface = Rect::from_min_max(bounds.min, bounds.max - vec2(0., 88.));
+        let surface = Rect::from_min_max(bounds.min, bounds.max - vec2(0., PLAYER_HEIGHT));
         let w = surface.width();
         let h = surface.height();
         let radius = (w * 0.171).min(h * 0.263).min(326.);
@@ -104,7 +168,13 @@ impl Scene {
     }
 
     fn backdrop(&self, ui: &Ui, art: &Art) {
-        let r = self.surface;
+        // In full screen the transport floats over a continuous backdrop.
+        // Keep the vinyl and lyric column fixed while it fades.
+        let r = if fullscreen(ui.ctx()) {
+            ui.max_rect()
+        } else {
+            self.surface
+        };
         let light = self.palette.light;
         let backdrop = art.backdrop(ui.ctx(), light);
         let texture = backdrop.size_vec2();
@@ -144,10 +214,6 @@ impl Scene {
     fn header(&self, ui: &Ui, art: &Art, sleeve: &mut bool) -> bool {
         let w = self.surface.width();
         let p = self.palette;
-        if fullscreen(ui.ctx()) {
-            fullscreen_button(ui, art, pos2(60., 37.) / ui.ctx().zoom_factor(), p);
-            return false;
-        }
         let back = hit(ui, area(37., 25., 40., 40.));
         if back.hovered() {
             rect(ui, back.rect, 8, p.wash(0.08));
@@ -299,7 +365,7 @@ fn tonearm(ui: &Ui, center: Pos2, r: f32, playing: bool, palette: Palette) {
 }
 
 impl View<'_> {
-    pub(super) fn now(&mut self) {
+    pub(super) fn now(&mut self, controls_opacity: f32) {
         let ui = &mut *self.ui;
         let a = self.art;
         let app = &mut *self.app;
@@ -307,7 +373,13 @@ impl View<'_> {
         let p = self.p;
         let scene = Scene::new(ui.max_rect(), p);
         scene.backdrop(ui, a);
-        if scene.header(ui, a, &mut app.discovery.sleeve_mode) {
+        if fullscreen(ui.ctx()) {
+            if controls_opacity > 0. {
+                let mut controls = ui.new_child(UiBuilder::new());
+                controls.multiply_opacity(controls_opacity);
+                fullscreen_button(&controls, a, pos2(60., 37.) / ui.ctx().zoom_factor(), p);
+            }
+        } else if scene.header(ui, a, &mut app.discovery.sleeve_mode) {
             app.back()
         }
         scene.vinyl(

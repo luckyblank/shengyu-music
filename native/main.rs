@@ -45,9 +45,8 @@ struct Player {
     hidden: bool,
     instance: Option<instance::Instance>,
     requested_capture: bool,
-    capture_fullscreen: bool,
-    capture_browse: bool,
-    capture_progress: bool,
+    capture_scene: String,
+    capture_fullscreen_at: Option<Instant>,
     closing: bool,
 }
 fn main() -> eframe::Result<()> {
@@ -113,7 +112,7 @@ fn main() -> eframe::Result<()> {
                         Page::Home
                     }
                     "report" => Page::Report,
-                    "now" | "browse" | "fullscreen" | "progress" => Page::Now,
+                    "now" | "browse" | "fullscreen" | "idle" | "wake" | "progress" => Page::Now,
                     "sleeve" => {
                         app.discovery.sleeve_mode = true;
                         Page::Now
@@ -202,9 +201,8 @@ fn main() -> eframe::Result<()> {
                 hidden: false,
                 instance,
                 requested_capture: false,
-                capture_fullscreen: scene == "fullscreen",
-                capture_browse: scene == "browse",
-                capture_progress: scene == "progress",
+                capture_scene: scene.clone(),
+                capture_fullscreen_at: None,
                 closing: false,
             }))
         }),
@@ -322,7 +320,7 @@ impl eframe::App for Player {
             .events
             .retain(|e| matches!(e, Event::Screenshot { .. }));
         // Exercise the real scroll path without changing playback position.
-        if self.capture_browse && self.frames == 4 {
+        if self.capture_scene == "browse" && self.frames == 4 {
             input.events.push(Event::PointerMoved(pos2(930., 550.)));
             input.events.push(Event::MouseWheel {
                 unit: MouseWheelUnit::Point,
@@ -330,12 +328,25 @@ impl eframe::App for Player {
                 modifiers: Modifiers::NONE,
             });
         }
-        if self.capture_progress && self.frames >= 4 {
+        if self.capture_scene == "progress" && self.frames >= 4 {
             let screen = ctx.screen_rect();
             let progress = self.app.position() / self.app.current().duration.max(1.);
             input.events.push(Event::PointerMoved(pos2(
                 screen.width() * progress,
                 screen.bottom() - views::PLAYER_HEIGHT,
+            )));
+        }
+        // Move over empty space. Exercise the real wake-up path after a full
+        // idle period, without depending on the user's mouse or screen focus.
+        if self.capture_scene == "fullscreen"
+            || (self.capture_scene == "wake"
+                && self
+                    .capture_fullscreen_at
+                    .is_some_and(|at| at.elapsed() >= Duration::from_millis(3600)))
+        {
+            input.events.push(Event::PointerMoved(pos2(
+                ctx.screen_rect().center().x + (self.frames % 2) as f32,
+                75.,
             )));
         }
     }
@@ -452,11 +463,25 @@ impl eframe::App for Player {
         }
         if let Some(path) = self.capture.as_ref() {
             // Exercise the real F11 transition after the native window exists.
-            if self.capture_fullscreen && self.frames == 2 && !fullscreen(ctx) {
+            let full = matches!(self.capture_scene.as_str(), "fullscreen" | "idle" | "wake");
+            if full && self.frames == 2 && !fullscreen(ctx) {
                 toggle_fullscreen(ctx)
             }
+            let ready = if full && fullscreen(ctx) {
+                let elapsed = self
+                    .capture_fullscreen_at
+                    .get_or_insert_with(Instant::now)
+                    .elapsed();
+                match self.capture_scene.as_str() {
+                    "idle" => elapsed >= Duration::from_millis(3500),
+                    "wake" => elapsed >= Duration::from_millis(3900),
+                    _ => true,
+                }
+            } else {
+                !full
+            };
             if self.frames >= 12
-                && (!self.capture_fullscreen || fullscreen(ctx))
+                && ready
                 && !self.requested_capture
                 && self.app.scan.is_none()
                 && (self.app.panel != Panel::Poster || self.app.poster.ready())
@@ -499,6 +524,7 @@ impl eframe::App for Player {
 }
 
 fn draw_window(ctx: &Context, app: &mut Music, art: &Art, compact: bool) -> (bool, bool) {
+    let controls_opacity = now_playing::controls_opacity(ctx, app, compact);
     let p = Palette::new(app.s.light);
     let style = ctx.style();
     if style.visuals.dark_mode == p.light || style.visuals.window_fill != p.dialog() {
@@ -543,10 +569,10 @@ fn draw_window(ctx: &Context, app: &mut Music, art: &Art, compact: bool) -> (boo
                 if compact {
                     screen.mini(&mut mini)
                 } else {
-                    screen.draw(&mut hide)
+                    screen.draw(&mut hide, controls_opacity)
                 }
             });
-            if !compact {
+            if !compact && controls_opacity > 0. {
                 // The page canvas can be narrower than the window. Give the
                 // transport its own layer so the seek target reaches both edges.
                 let size = vec2(view.width(), views::PLAYER_HEIGHT + views::SEEK_MARGIN);
@@ -559,6 +585,7 @@ fn draw_window(ctx: &Context, app: &mut Music, art: &Art, compact: bool) -> (boo
                     .sense(Sense::hover());
                 ctx.set_sublayer(area_layer, bar.layer());
                 bar.show(ctx, |ui| {
+                    ui.multiply_opacity(controls_opacity);
                     ui.set_max_size(size);
                     ui.set_min_size(size);
                     ui.set_clip_rect(view);
