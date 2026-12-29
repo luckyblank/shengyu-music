@@ -1,0 +1,86 @@
+.chartStrip .tabs{margin:0 auto 0 36px}
+.favArt .cover{opacity:.18}.favArt{background:linear-gradient(130deg,#ffb59b,#fb5042 65%,#d83039)}
+:root.night{--ink:#f5f5f6;--muted:#a1a4ae;--line:#ffffff14;--bg:#101216;--paper:#191c21;--side:#121419;--light:#ffffff0c;--soft:#ff644421;--low:#c9cbd2;--red:#ff674e;--teal:#71cbbb}
+.night body{background:#070809}.night #stage{box-shadow:0 20px 80px #0006}
+.night .topbar{z-index:4}.night .sidebar{background:linear-gradient(160deg,#181a21,#12151b 55%,#13161b)}
+.night .brand{color:#fff}.night .navitem{font-weight:400}.night .navitem.selected,.night .navitem.selected:hover{background:linear-gradient(105deg,#ff4833,#fb6747);color:#fff;font-weight:600;box-shadow:0 4px 18px #f439191c}
+.night .navitem.selected small{color:#fffd}.night .navitem:hover{background:#ffffff0b}
+.night .navitem.selected .ic{stroke-width:2}.night .nTitle{color:#8d919c}
+.night .player:not(.inverse){background:#171a20;box-shadow:0 -6px 28px #0002}
+.night .player{z-index:3}.night .pause,.night .btn.primary{background:linear-gradient(115deg,#ff4933,#ff7052);box-shadow:0 4px 18px #fa563220}
+.night .pause:hover,.night .btn.primary:hover{filter:brightness(1.1)}
+.night .inverse .pause{background:white}
+.night .searchbar,.night .searchbar kbd{background:#ffffff0c;border-color:#ffffff12}.night .searchbar{color:#b1b5bf}
+.night .searchbar.focus,.night .searchbar:hover{border-color:var(--red);color:#fff}
+.night .topRight,.night .searchbar.filled{color:var(--ink)}
+.night .btn:not(.primary){background:#ffffff0a;border-color:#ffffff21}
+.night .songLine:hover{background:#ffffff08}.night .songLine{border-color:#ffffff0d}.night .songLine:last-child{border:none}
+.night .heat i{background:#a36352}.night .songLine:nth-child(-n+4) .heat i{background:var(--red)}
+.night .tableHead{color:var(--muted)}.night .trackTitle b{font-weight:500}.night .currentRow b{font-weight:600}
+.night .coast,.night .cat{color:white}.night .cat .heroText h1,.night .fm .heroText h1{font:40px/1.4 var(--serif);letter-spacing:4px;margin:6px 0}
+.night .cat .heroText p,.night .fm .heroText p{color:var(--low)}.night .hero .edition{color:#ffc6a1}
+.night .cat{height:252px;padding-left:37px}.night .cat .pano{height:407%;top:-15%!important}.night .cat+.dailyLine{height:66px}
+.night .cat .btn{margin-top:17px}.night .fm .pano{width:100%;left:0;height:345%;top:-122%!important}
+.night .station .cover,.night .album .cover{box-shadow:0 6px 19px #0002}.night .station .cover{box-shadow:none}
+.night .lineup:after{background:#53565f}.night .liveNow:after{background:var(--red)}
+.night .best{background:linear-gradient(115deg,#213536,#171f23);border:1px solid #ffffff0e}
+.night .collectionHeader.artist{background:linear-gradient(105deg,#153934,#192829 44%,#14171b)}
+.night .collectionHeader.favorites{background:linear-gradient(108deg,#492325,#221b20 52%,#14151a)}
+.night .collectionHeader.playlist{background:linear-gradient(105deg,#221b1d,#151517)}
+.night .road{mask-image:linear-gradient(90deg,transparent 32%,#000 60%)}.night .road .pano{height:437%;top:-327%!important}
+.night .suggestion{z-index:5;background:#1a1d23;box-shadow:0 16px 65px #0008}.night .veil{background:#0004;z-index:3}
+.night .entry span{background:#ee503b}
+.night .entry{box-shadow:0 7px 48px #ff623313;border-color:#ffffff20}.night .entry:hover{border-color:var(--red)}
+.night .arrangement .cover{border:2px solid #ffffff2e;box-shadow:0 6px 28px #0007}
+.night [data-page=search]{background:radial-gradient(ellipse at 58% 18%,#29232a 0,transparent 51%),var(--bg)}
+.night .discList .vinyl,.vinyl{display:inline-grid;position:relative;place-items:center;border-radius:50%;flex-shrink:0;border:1px solid #ffffff47;box-shadow:0 4px 9px #0006,inset 0 0 0 1px #000;background:repeating-radial-gradient(#0005 0px 1px,transparent 1px 2px),conic-gradient(#08090b,#59575a 10%,#0c0d10 19%,#101115 33%,#4a4a4c 41%,#1e1e21 48%,#070809 52%,#55565c 60%,#141418 70%,#151316 80%,#363636 92%,#08090b)}
+.vinyl:after{content:'';width:5px;height:5px;position:absolute;background:#08090d;border-radius:50%;border:1px solid #ffffff5e}
+.vinyl .cover,.currentLink .vinyl .cover{border-radius:50%;box-shadow:0 0 0 1px #fff3}.night .currentLink{gap:15px}
+.night :is([data-page=discover],[data-page=suggest]) main{top:0;left:218px;width:1222px;height:872px;overflow-y:auto;scrollbar-width:none;scroll-padding:90px 0 15px}
+.feature{height:463px;position:relative;background:linear-gradient(180deg,#04090d55 0%,transparent 22%,transparent 82%,var(--bg)),url('assets/mercury.png') center 69%/cover}
+.featureText{position:absolute;top:130px;left:64px}
+.featureText .edition{font-size:13px;color:#ff9979;letter-spacing:2px;gap:12px}.featureText .edition i{width:34px}
+.featureTitle{position:relative;display:flex;align-items:end;margin:19px 0 18px -3px}
+.featureTitle h1{font:80px/1.12 var(--serif);letter-spacing:12px;color:#fffbef;text-shadow:0 4px 28px #0003}
+.featureTitle span{font:62px/.9 "Edwardian Script ITC","Kunstler Script",cursive;color:#ff835d;transform:rotate(-10deg) translate(-7px,0)}
+.featureText p{font-size:16px;color:#d6d6d7;letter-spacing:1.5px;display:flex;gap:17px;align-items:center}
+.featureText p i{height:3px;width:3px;background:#acb0b2;border-radius:50%}.featureText .actions{margin-top:31px;gap:15px}
+.featureText .actions>*{height:44px}.featureText .primary{font-size:15px;min-width:140px;gap:10px;letter-spacing:.4px}
+.featureText .actions button:not(.primary),.featureNext button{border:1px solid #ffffff3d;background:#ffffff10;border-radius:50%;width:44px}
+.featureText .i-more{height:22px;width:22px}.featureNext{display:flex;align-items:center;gap:11px;position:absolute;right:40px;bottom:52px;color:#b9bdc3;font-size:13px}
+.featureNext b{color:white;font-size:17px}.featureNext i{width:67px;height:2px;background:linear-gradient(to right,#ff654c 25%,#ffffff30 25%)}
+.featureNext button{height:32px;width:32px;margin-left:9px;color:#fff}
+.discList{display:flex;align-items:center;justify-content:space-between;margin:0 40px 11px;height:90px;border-bottom:1px solid var(--line);padding-bottom:16px}
+.discList button{font-size:17px;text-align:left;font-weight:600;gap:16px;justify-content:start;min-width:175px}
+.discList small{display:block;font-size:13px;font-weight:400;color:var(--muted);margin-top:5px}
+.discList .vinyl{transition:transform .6s}.discList button:hover .vinyl{transform:rotate(48deg)}
+.featuredAlbums,.belowFold{padding:0 40px}.featuredAlbums .sectionLine{height:68px}
+.featuredAlbums h2{font-size:23px}.featuredAlbums .pills{margin:0 auto 0 24px;gap:2px}.featuredAlbums .pills button:not(.active){color:var(--muted)}
+.featuredAlbums .album b{font-size:16px;font-weight:600}.featuredAlbums .album small{font-size:13px;margin-top:4px}.featuredAlbums .album>.cover{margin-bottom:11px}
+.belowFold{margin-top:22px;padding-bottom:38px}
+.night .npBack .cover{filter:blur(48px);opacity:.65}
+.night .npInfo h1{font:62px var(--serif);letter-spacing:9px;margin:20px 0 12px}.night .npBack{background:#071418}
+.night .avatar{display:block;overflow:hidden;box-shadow:0 0 0 1px #ffffff35}.night .avatar .cover{vertical-align:top}
+.night .discList{height:84px;margin-bottom:5px}.night .featuredAlbums .sectionLine{height:65px}
+.night .cat{height:241px}.night .moreMusic .sectionLine{margin-top:10px}
+.night .feature{background-image:linear-gradient(180deg,#03081194 0,transparent 24%,transparent 81%,var(--bg)),url('assets/mercury.png')}
+.night .featureNext{bottom:39px}
+.night .collectionHeader.artist{background:linear-gradient(105deg,#142e2b,#0c1f1e);padding:0 42px}
+.night .artistArt,.night .collectionVinyl{position:absolute;height:100%;width:535px;right:0;top:0;display:flex;align-items:center;pointer-events:none;z-index:-1}
+.night .artistArt{mask-image:linear-gradient(to right,transparent,#000 45%)}
+.night .collectionHeader.artist>.cover{display:none}.night .collectionHeader.artist h1{font-size:44px;letter-spacing:5px;line-height:1.2}
+.night .collectionHeader.artist h1:after{content:'Guo Ding';font:42px 'Edwardian Script ITC','Kunstler Script',cursive;color:#a1dac4;display:inline-block;letter-spacing:0;transform:rotate(-7deg);margin-left:17px}
+.night .collectionVinyl{opacity:.52;justify-content:center;mask-image:linear-gradient(90deg,transparent 3%,black)}
+.night .collectionVinyl .vinyl{transform:rotate(20deg) scale(1.6);opacity:.81}.night .collectionVinyl .cover{height:124px!important;width:124px!important}
+.night .collectionVinyl .vinyl:after{height:11px;width:11px}.night .favArt{background:linear-gradient(134deg,#ffa077,#fd4537 57%,#bc243e)}.night .favArt .cover{opacity:.13}
+.night .npSky{position:absolute;inset:0;z-index:-1;opacity:.23;background:linear-gradient(90deg,#04040800,#020c13d9),url('assets/mercury.png') 74% bottom/cover}
+.night .npBack .cover{opacity:.31}.night .record{right:-29px}.night .npLayout{gap:136px}
+.night .npTop .actions{color:#d7e3e5}
+.night .npSong,.night .npBar button{color:#cfdbde}
+.night #stage.scrolled .topbar:before{content:'';position:absolute;inset:0 -35px 0 -40px;z-index:-1;background:#11151bfa;box-shadow:0 5px 25px #04050622}
+[data-page=suggest] main{filter:blur(5px);pointer-events:none}
+#stage .veil{backdrop-filter:none}
+@media(prefers-reduced-motion:reduce){.discList button:hover .vinyl{transform:none}}.night .artistArt .cover{transform:translateY(83px)}
+.night .artistArt{mask-image:linear-gradient(90deg,transparent 3%,black 52%)}
+.night .hero.cat .pano{top:-9%!important}
+.night [data-page=daily] .miniTracks{row-gap:14px}
