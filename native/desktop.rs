@@ -171,8 +171,106 @@ mod platform {
         timeline_second: Option<(u64, u64)>,
     }
 
+    // winit has applied the monitor DPI by now. Work in physical pixels for
+    // both rectangles, before the first visible frame. Never run this on redraw,
+    // restore or tray activation, so a user-moved window stays where it was left.
+    fn center_on_open(hwnd: HWND) {
+        use windows::Win32::{
+            Foundation::RECT,
+            Graphics::Gdi::{
+                GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+            },
+            UI::WindowsAndMessaging::{
+                GetWindowRect, IsIconic, IsZoomed, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
+            },
+        };
+        let mut bounds = RECT::default();
+        let mut monitor = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            if IsIconic(hwnd).as_bool()
+                || IsZoomed(hwnd).as_bool()
+                || GetWindowRect(hwnd, &mut bounds).is_err()
+                || !GetMonitorInfoW(
+                    MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+                    &mut monitor,
+                )
+                .as_bool()
+            {
+                return;
+            }
+            if let Some([x, y, width, height]) = opening_bounds(
+                monitor.rcWork,
+                bounds.right - bounds.left,
+                bounds.bottom - bounds.top,
+            ) {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND::default(),
+                    x,
+                    y,
+                    width,
+                    height,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+
+    fn opening_bounds(
+        work: windows::Win32::Foundation::RECT,
+        width: i32,
+        height: i32,
+    ) -> Option<[i32; 4]> {
+        let (w, h) = (work.right - work.left, work.bottom - work.top);
+        if w <= 0 || h <= 0 || width <= 0 || height <= 0 {
+            return None;
+        }
+        // On a small display, fit the entire player without stretching the art.
+        let scale = (w as f64 / width as f64)
+            .min(h as f64 / height as f64)
+            .min(1.);
+        let width = (width as f64 * scale).round() as i32;
+        let height = (height as f64 * scale).round() as i32;
+        Some([
+            work.left + (w - width) / 2,
+            work.top + (h - height) / 2,
+            width,
+            height,
+        ])
+    }
+
+    #[test]
+    fn initial_window_respects_taskbars_and_secondary_monitor_origins() {
+        use windows::Win32::Foundation::RECT;
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        assert_eq!(opening_bounds(work, 1320, 880), Some([300, 80, 1320, 880]));
+        let second = RECT {
+            left: -1872,
+            top: -200,
+            right: 0,
+            bottom: 880,
+        };
+        assert_eq!(
+            opening_bounds(second, 540, 150),
+            Some([-1206, 265, 540, 150])
+        );
+        assert_eq!(opening_bounds(work, 1980, 1320), Some([180, 0, 1560, 1040]));
+        assert_eq!(opening_bounds(RECT::default(), 1320, 880), None);
+    }
+
     impl Desktop {
         pub fn new(hwnd: isize) -> Self {
+            if hwnd != 0 {
+                center_on_open(window(hwnd));
+            }
             unsafe {
                 let runtime_initialized = RoInitialize(RO_INIT_SINGLETHREADED).is_ok();
                 let shared = Arc::new(Shared {

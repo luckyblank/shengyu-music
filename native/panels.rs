@@ -49,16 +49,24 @@ impl Music {
             Id::new(("music-panel", panel as u8))
         };
         if panel != Panel::None || has_warning {
-            let mut rect = ctx.screen_rect();
+            let screen = ctx.screen_rect();
+            let mut rect = screen;
             if !has_warning
                 && matches!(
                     panel,
                     Panel::Search | Panel::Queue | Panel::Eq | Panel::Lyrics | Panel::Menu
                 )
             {
-                let center = rect.center().y;
-                rect.min.y = center - 410.;
-                rect.max.y = center + 391.;
+                // Leave the live search field, window controls and transport
+                // interactive. The visual veil still covers the entire viewport.
+                let wide = matches!(self.page, Page::Now | Page::Mv);
+                let inset = if wide {
+                    0.
+                } else {
+                    ((screen.height() - 960.) / 2.).max(0.)
+                };
+                rect.min.y += inset + if wide { 86. } else { 70. };
+                rect.max.y -= inset + 88.;
             }
             // A click promotes an Area in egui's stacking order. Keep the
             // active dialog directly above its scrim even across reopenings.
@@ -71,7 +79,8 @@ impl Music {
                 .show(ctx, |ui| {
                     let response = ui.allocate_rect(rect, Sense::click());
                     ui.painter()
-                        .rect_filled(rect, 0, Color32::from_black_alpha(150));
+                        .with_clip_rect(screen)
+                        .rect_filled(screen, 0, p.scrim());
                     if response.clicked() && !has_warning {
                         self.panel = Panel::None;
                     }
@@ -89,11 +98,12 @@ impl Music {
                 .open(&mut open)
                 .frame(overlay_frame(ctx, p))
                 .show(ctx, |ui| {
+                    panel_style(ui);
                     ui.label(
                         RichText::new("原存档已保留，本次修改暂不保存。")
                             .size(17.0)
                             .strong()
-                            .color(ACC),
+                            .color(p.accent()),
                     );
                     ui.add_space(12.0);
                     ui.label(warning.as_deref().unwrap_or_default());
@@ -142,12 +152,23 @@ impl Music {
                     .title_bar(false)
                     .anchor(Align2::CENTER_TOP, vec2(29., top))
             } else if matches!(panel, Panel::Queue | Panel::Lyrics) {
-                window.anchor(Align2::RIGHT_CENTER, vec2(-28.0, -20.0))
+                if self.page == Page::Now {
+                    let offset = crate::now_playing::panel_offset(ctx.screen_rect().width());
+                    window.anchor(Align2::CENTER_CENTER, offset)
+                } else {
+                    window.anchor(Align2::RIGHT_CENTER, vec2(-28.0, -20.0))
+                }
             } else {
                 window.anchor(Align2::CENTER_CENTER, vec2(0.0, -20.0))
             };
             window.show(ctx, |ui| {
-                panel_style(ui, p);
+                panel_style(ui);
+                if matches!(
+                    panel,
+                    Panel::New | Panel::Rename | Panel::Delete | Panel::Clear | Panel::Menu
+                ) {
+                    ui.set_width(width);
+                }
                 match panel {
                     Panel::Search => self.search_overlay(ui, p),
                     Panel::Queue => self.queue_overlay(ui, art, p),
@@ -159,17 +180,12 @@ impl Music {
                     Panel::Clear => {
                         ui.label("清空最近播放列表？听歌报告中的累计记录会保留。");
                         ui.add_space(12.0);
-                        ui.horizontal(|ui| {
-                            if ui.button("取消").clicked() {
-                                self.panel = Panel::None;
-                            }
-                            if primary(ui, "清空记录").clicked() {
-                                self.s.recent.clear();
-                                self.changed();
-                                self.panel = Panel::None;
-                                self.notify("最近播放已清空");
-                            }
-                        });
+                        if self.confirm(ui, "清空记录", true) {
+                            self.s.recent.clear();
+                            self.changed();
+                            self.panel = Panel::None;
+                            self.notify("最近播放已清空");
+                        }
                     }
                     Panel::Metadata => self.metadata_overlay(ui, art, p),
                     Panel::Menu => self.menu_overlay(ui, art, p),
@@ -204,7 +220,7 @@ impl Music {
                     .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -106.0))
                     .show(ctx, |ui| {
                         Frame::popup(ui.style())
-                            .fill(p.raised)
+                            .fill(p.dialog())
                             .stroke(Stroke::new(1.0f32, p.line))
                             .corner_radius(12)
                             .inner_margin(Margin::symmetric(18, 12))
@@ -554,7 +570,10 @@ impl Music {
                 };
                 let ui = &mut cols[i / 5];
                 ui.horizontal(|ui| {
-                    ui.colored_label(if i < 3 { ACC } else { p.grey }, format!("{:02}", i + 1));
+                    ui.colored_label(
+                        if i < 3 { p.accent() } else { p.grey },
+                        format!("{:02}", i + 1),
+                    );
                     let label = format!(
                         "{}   ·   {}",
                         art::shorten(&t.title, if online { 8 } else { 9 }),
@@ -572,9 +591,9 @@ impl Music {
                         let new = !t.catalog_only
                             && (0..14 * 86400).contains(&now.saturating_sub(t.added));
                         let (badge, color) = if hottest.iter().any(|(hot, _)| hot == id) {
-                            ("爆", ACC)
+                            ("爆", p.accent())
                         } else if new {
-                            ("NEW", ACC)
+                            ("NEW", p.accent())
                         } else {
                             ("HOT", p.faint)
                         };
@@ -1028,6 +1047,19 @@ impl Music {
         );
     }
 
+    fn confirm(&mut self, ui: &mut Ui, label: &str, enabled: bool) -> bool {
+        let mut confirmed = false;
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                confirmed = ui.add_enabled(enabled, primary_button(label)).clicked();
+                if ui.add_sized(vec2(88., 37.), Button::new("取消")).clicked() {
+                    self.panel = Panel::None;
+                }
+            });
+        });
+        confirmed
+    }
+
     fn name_overlay(&mut self, ui: &mut Ui, panel: Panel, p: Palette, focus: bool) {
         ui.label(if panel == Panel::New {
             "为歌单起一个名字"
@@ -1037,6 +1069,8 @@ impl Music {
         let response = ui.add(
             TextEdit::singleline(&mut self.editing)
                 .char_limit(80)
+                .margin(vec2(12., 10.))
+                .hint_text("歌单名称")
                 .desired_width(f32::INFINITY),
         );
         if focus {
@@ -1057,55 +1091,43 @@ impl Music {
                 }
             }
         }
-        ui.horizontal(|ui| {
-            if ui.button("取消").clicked() {
-                self.panel = Panel::None;
-            }
-            if ui
-                .add_enabled(
-                    valid,
-                    Button::new(if panel == Panel::New {
-                        "创建歌单"
-                    } else {
-                        "保存名称"
-                    })
-                    .fill(ACC),
-                )
-                .clicked()
-                || enter && valid
-            {
-                let name = self.editing.trim().to_string();
-                if panel == Panel::New {
-                    let pending = ui
-                        .ctx()
-                        .data(|data| data.get_temp::<String>(pending_playlist_track()));
-                    let ids = pending
-                        .filter(|id| self.track(id).is_some() && self.target == *id)
-                        .into_iter()
-                        .collect();
-                    self.s.playlists.push(Playlist { name, ids });
-                    self.playlist = self.s.playlists.len() - 1;
-                    let populated = !self.s.playlists[self.playlist].ids.is_empty();
-                    ui.ctx()
-                        .data_mut(|data| data.remove::<String>(pending_playlist_track()));
-                    self.go(Page::Playlist);
-                    self.notify(if populated {
-                        "歌单已创建，歌曲已加入"
-                    } else {
-                        "歌单已创建"
-                    });
-                } else if let Some(list) = self.s.playlists.get_mut(self.playlist) {
-                    list.name = name;
-                    self.panel = Panel::None;
-                    self.notify("歌单已重命名");
+        let submit = if panel == Panel::New {
+            "创建歌单"
+        } else {
+            "保存名称"
+        };
+        if self.confirm(ui, submit, valid) || enter && valid {
+            let name = self.editing.trim().to_string();
+            if panel == Panel::New {
+                let pending = ui
+                    .ctx()
+                    .data(|data| data.get_temp::<String>(pending_playlist_track()));
+                let ids = pending
+                    .filter(|id| self.track(id).is_some() && self.target == *id)
+                    .into_iter()
+                    .collect();
+                self.s.playlists.push(Playlist { name, ids });
+                self.playlist = self.s.playlists.len() - 1;
+                let populated = !self.s.playlists[self.playlist].ids.is_empty();
+                ui.ctx()
+                    .data_mut(|data| data.remove::<String>(pending_playlist_track()));
+                self.go(Page::Playlist);
+                self.notify(if populated {
+                    "歌单已创建，歌曲已加入"
                 } else {
-                    self.panel = Panel::None;
-                    self.notify("歌单已不存在");
-                }
-                self.editing.clear();
-                self.changed();
+                    "歌单已创建"
+                });
+            } else if let Some(list) = self.s.playlists.get_mut(self.playlist) {
+                list.name = name;
+                self.panel = Panel::None;
+                self.notify("歌单已重命名");
+            } else {
+                self.panel = Panel::None;
+                self.notify("歌单已不存在");
             }
-        });
+            self.editing.clear();
+            self.changed();
+        }
     }
 
     fn delete_overlay(&mut self, ui: &mut Ui, p: Palette) {
@@ -1116,18 +1138,13 @@ impl Music {
         ui.label(format!("删除歌单「{}」？", list.name));
         ui.label(RichText::new("音乐文件与收藏记录会保留。").color(p.faint));
         ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            if ui.button("取消").clicked() {
-                self.panel = Panel::None;
-            }
-            if primary(ui, "删除歌单").clicked() {
-                self.s.playlists.remove(self.playlist);
-                self.playlist = self.playlist.saturating_sub(1);
-                self.changed();
-                self.go(Page::Home);
-                self.notify("歌单已删除");
-            }
-        });
+        if self.confirm(ui, "删除歌单", true) {
+            self.s.playlists.remove(self.playlist);
+            self.playlist = self.playlist.saturating_sub(1);
+            self.changed();
+            self.go(Page::Home);
+            self.notify("歌单已删除");
+        }
     }
 
     fn metadata_overlay(&mut self, ui: &mut Ui, art: &Art, p: Palette) {
@@ -1264,50 +1281,78 @@ impl Music {
                     .corner_radius(7),
             );
             ui.vertical(|ui| {
-                ui.strong(&t.title);
-                ui.label(RichText::new(&t.artist).color(p.faint));
+                ui.spacing_mut().item_spacing.y = 4.;
+                ui.add(Label::new(RichText::new(&t.title).size(17.).strong()).truncate())
+                    .on_hover_text(&t.title);
+                ui.add(Label::new(RichText::new(&t.artist).color(p.faint)).truncate())
+                    .on_hover_text(&t.artist);
             });
         });
         ui.separator();
+        // Keep the nine common actions aligned even when the album is absent
+        // or the like label changes. Extra file/playlist actions stay below.
+        let width = (ui.available_width() - 2. * ui.spacing().item_spacing.x) / 3.;
+        let action = |ui: &mut Ui, icon: &str, text: &str| {
+            let primary = icon == "play";
+            let tint = if primary { Color32::WHITE } else { p.grey };
+            let image = art.button_icon(icon, tint);
+            let mut button =
+                Button::opt_image_and_text(image, Some(RichText::new(text).color(tint).into()))
+                    .corner_radius(10);
+            if primary {
+                button = button.fill(PRIMARY_FILL).stroke(Stroke::NONE);
+            }
+            ui.add_sized(vec2(width, 42.), button)
+                .on_hover_cursor(CursorIcon::PointingHand)
+        };
         ui.horizontal(|ui| {
-            if primary(ui, "立即播放").clicked() {
+            if action(ui, "play", "立即播放").clicked() {
                 self.panel = Panel::None;
                 self.play(&id, 0.);
             }
-            if ui.button("下一首播放").clicked() {
+            if action(ui, "play-next", "下一首播放").clicked() {
                 self.enqueue(&id, true)
             }
-            if ui.button("加入队列").clicked() {
+            if action(ui, "list-add", "加入队列").clicked() {
                 self.enqueue(&id, false)
             }
         });
         ui.horizontal(|ui| {
-            if ui
-                .button(if self.s.liked.contains(&id) {
+            if action(
+                ui,
+                "heart",
+                if self.s.liked.contains(&id) {
                     "取消喜欢"
                 } else {
                     "喜欢这首歌"
-                })
-                .clicked()
+                },
+            )
+            .clicked()
             {
                 self.like(&id);
                 self.panel = Panel::None
             }
-            if ui.button("查看歌词").clicked() {
+            if action(ui, "lyrics", "查看歌词").clicked() {
                 self.open_lyrics(Some(id.clone()))
             }
-            if ui.button("生成海报").clicked() {
+            if action(ui, "image", "生成海报").clicked() {
                 self.show_poster(&id)
             }
         });
         ui.horizontal(|ui| {
-            if ui.button("歌手主页").clicked() {
+            if action(ui, "user", "歌手主页").clicked() {
                 self.open_group(t.artist.clone(), true)
             }
-            if !t.album.trim().is_empty() && ui.button("查看专辑").clicked() {
+            if ui
+                .add_enabled_ui(!t.album.trim().is_empty(), |ui| {
+                    action(ui, "disc", "查看专辑")
+                })
+                .inner
+                .clicked()
+            {
                 self.open_group(t.album.clone(), false)
             }
-            if ui.button("频谱 MV").clicked()
+            if action(ui, "wave", "频谱 MV").clicked()
                 && (self.s.current.as_ref() == Some(&id) || self.play(&id, 0.))
             {
                 self.go(Page::Mv)
@@ -1641,17 +1686,26 @@ impl Music {
             });
             ui.add_space(65.);
         } else {
-            let at = if live { self.lyric_time() } else { -1. };
+            let at = live.then(|| self.lyric_time());
+            let offset_seconds = self.offset_seconds(&id);
             let sheet = self.lrc.view.as_ref().map_or(&self.lyrics, |v| &v.1);
             let seek = ui
                 .allocate_ui_with_layout(
                     vec2(ui.available_width(), height),
                     Layout::top_down(Align::Min),
-                    |ui| crate::effects::lyrics(ui, sheet, at, self.s.lyric_color),
+                    |ui| {
+                        crate::effects::lyrics(
+                            ui,
+                            sheet,
+                            at,
+                            offset_seconds,
+                            self.s.lyric_color,
+                            0.,
+                        )
+                    },
                 )
                 .inner;
-            if let Some(time) = seek {
-                let target = (time + self.offset_seconds(&id)).max(0.);
+            if let Some(target) = seek {
                 if live {
                     self.seek(target)
                 } else {
@@ -1695,12 +1749,16 @@ impl Music {
             {
                 self.set_auto_lyrics(enabled)
             }
-            ui.weak("点击歌词可跳转　·　时间微调仅对这首歌生效");
+            ui.label(
+                RichText::new("可滚动浏览，点击歌词跳转　·　微调仅对这首歌生效")
+                    .size(13.)
+                    .color(p.faint),
+            );
         });
     }
 }
 
-fn panel_style(ui: &mut Ui, p: Palette) {
+fn panel_style(ui: &mut Ui) {
     let s = ui.style_mut();
     s.spacing.item_spacing = vec2(10., 12.);
     s.spacing.button_padding = vec2(12., 7.);
@@ -1713,40 +1771,67 @@ fn panel_style(ui: &mut Ui, p: Palette) {
     ] {
         s.text_styles.insert(style, FontId::proportional(size));
     }
-    let v = &mut s.visuals;
-    v.faint_bg_color = p.raised;
-    v.extreme_bg_color = p.bg;
-    v.hyperlink_color = ACC;
-    v.widgets.noninteractive.fg_stroke = Stroke::new(1f32, p.grey);
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1f32, p.line);
-    for (widget, bg, fg) in [
-        (&mut v.widgets.inactive, p.raised, p.grey),
-        (&mut v.widgets.hovered, p.line, p.ink),
-        (&mut v.widgets.active, p.raised, ACC),
-    ] {
-        widget.corner_radius = CornerRadius::same(9);
-        widget.bg_fill = bg;
-        widget.weak_bg_fill = bg;
-        widget.fg_stroke = Stroke::new(1f32, fg);
-        widget.bg_stroke = Stroke::new(1f32, p.line);
-    }
-    v.widgets.active.bg_stroke = Stroke::new(1f32, ACC);
-    v.selection.bg_fill = Color32::from_rgba_unmultiplied(255, 103, 78, 48);
-    v.selection.stroke = Stroke::new(1.2f32, ACC);
+}
+// White text needs a deeper coral fill than the small decorative accents.
+const PRIMARY_FILL: Color32 = Color32::from_rgb(203, 61, 38);
+
+pub(super) fn primary_button(text: &str) -> Button<'static> {
+    Button::new(RichText::new(text).color(Color32::WHITE))
+        .fill(PRIMARY_FILL)
+        .stroke(Stroke::NONE)
+        .corner_radius(9)
+        .min_size(vec2(105., 37.))
 }
 fn primary(ui: &mut Ui, text: &str) -> Response {
-    ui.add(
-        Button::new(RichText::new(text).color(Color32::WHITE))
-            .fill(ACC)
-            .corner_radius(8)
-            .min_size(vec2(105.0, 37.0)),
-    )
+    ui.add(primary_button(text))
+        .on_hover_cursor(CursorIcon::PointingHand)
 }
 
 fn overlay_frame(ctx: &Context, p: Palette) -> Frame {
     Frame::window(&ctx.style())
-        .fill(p.panel)
+        .fill(p.dialog())
         .stroke(Stroke::new(1.0f32, p.line))
         .corner_radius(16)
         .inner_margin(Margin::same(20))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        let level = |c: Color32| {
+            let rgb = Rgba::from(c);
+            0.05 + 0.2126 * rgb.r() + 0.7152 * rgb.g() + 0.0722 * rgb.b()
+        };
+        let (a, b) = (level(a), level(b));
+        a.max(b) / a.min(b)
+    }
+
+    #[test]
+    fn popup_text_and_lyrics_stay_legible_on_both_palettes() {
+        assert!(contrast(PRIMARY_FILL, Color32::WHITE) >= 4.5);
+        for light in [true, false] {
+            let p = Palette::new(light);
+            assert!(contrast(p.panel, p.dialog()) < 1.2);
+            for fg in [p.ink, p.grey, p.faint, p.accent()] {
+                for bg in [p.dialog(), p.raised] {
+                    assert!(contrast(fg, bg) >= 4.5);
+                }
+            }
+            for color in [
+                [255; 3],
+                [0; 3],
+                [125; 3],
+                [113, 203, 187],
+                [119, 175, 225],
+                [255, 103, 78],
+                [238, 198, 111],
+            ] {
+                let ink = crate::effects::lyric_ink(p, color);
+                assert!(contrast(ink, p.raised) >= 4.5);
+                assert!(contrast(ink, p.dialog()) >= 4.5);
+            }
+        }
+    }
 }

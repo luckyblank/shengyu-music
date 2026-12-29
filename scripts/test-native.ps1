@@ -94,6 +94,25 @@ function Invoke-ShengyuScreen([string]$Screen, [switch]$ImportAudio) {
                 }
             }
             if ($colors.Count -lt 12) { throw "$Screen returned a blank frame" }
+            # Sample the empty sky and the lower edge of the transport at
+            # relative positions so the same checks work in F11 and at high DPI.
+            $light = $Screen.StartsWith('light')
+            $mode = $Screen -replace '^light',''
+            if ($mode -in @('now','fullscreen','sleeve','browse','mv')) {
+                foreach ($point in @(@(0.12, 0.15),@(0.83, 0.982))) {
+                    $pixel = $frame.GetPixel([int]($frame.Width * $point[0]),[int]($frame.Height * $point[1]))
+                    if (($light -and $pixel.GetBrightness() -lt 0.68) -or
+                        (!$light -and $pixel.GetBrightness() -gt 0.33)) {
+                        throw "$Screen mismatched player background or transport at $point"
+                    }
+                }
+            }
+            if ($Screen -eq 'lightmenu') {
+                $dimmed = $frame.GetPixel([int]($frame.Width * 0.11),[int]($frame.Height * 0.09))
+                if ($dimmed.GetBrightness() -lt 0.72 -or $dimmed.GetBrightness() -gt 0.94) {
+                    throw 'Check the light mode scrim. It should gently dim the entire background.'
+                }
+            }
             Write-Host "PASS $Screen $($frame.Width)x$($frame.Height)"
         } finally {
             $frame.Dispose()
@@ -118,8 +137,15 @@ function Wait-ShengyuWindow([IntPtr]$Window, [string]$Bounds, [int]$Corner, [boo
 
 function Test-ShengyuWindow([IntPtr]$Window) {
     Wait-ShengyuWindow $Window '' 2 $false
+    for ($n = 0; $n -lt 100 -and ![ShengyuSmokeWindow]::IsWorkAreaCentered($Window,2); $n++) {
+        Start-Sleep -Milliseconds 100
+    }
+    if (![ShengyuSmokeWindow]::IsWorkAreaCentered($Window,2)) {
+        throw "Startup window is not centered in the monitor work area. Window $([ShengyuSmokeWindow]::WindowBounds($Window)), work area $([ShengyuSmokeWindow]::WorkBounds($Window))."
+    }
     $original = [ShengyuSmokeWindow]::WindowBounds($Window)
     $display = [ShengyuSmokeWindow]::DisplayBounds($Window)
+    Write-Host "PASS startup centered within 2 pixels of work area $([ShengyuSmokeWindow]::WorkBounds($Window))"
     [void][ShengyuSmokeWindow]::ShowWindowAsync($Window,3)
     Wait-ShengyuWindow $Window '' 1 $true
     [void][ShengyuSmokeWindow]::ShowWindowAsync($Window,9)
@@ -132,6 +158,17 @@ function Test-ShengyuWindow([IntPtr]$Window) {
     [ShengyuSmokeWindow]::Key($Window,0x1b) # Escape
     Wait-ShengyuWindow $Window $original 2 $false
     Write-Host "PASS F11 filled monitor $display and Escape restored $original"
+    $moved = [ShengyuSmokeWindow]::MoveWithinWorkArea($Window)
+    if ($moved -ne $original) {
+        Wait-ShengyuWindow $Window $moved 2 $false
+        # Let this window process its own move event before toggling fullscreen.
+        Start-Sleep -Milliseconds 300
+        [ShengyuSmokeWindow]::Key($Window,0x7a)
+        Wait-ShengyuWindow $Window $display 1 $false
+        [ShengyuSmokeWindow]::Key($Window,0x1b)
+        Wait-ShengyuWindow $Window $moved 2 $false
+        Write-Host "PASS F11 and Escape retained the manually moved position $moved"
+    }
 }
 
 function Test-ShengyuInstance {
@@ -166,11 +203,32 @@ public static class ShengyuSmokeWindow {
         if (!GetWindowRect(hwnd,out r)) throw new Exception("Cannot inspect app window");
         return r.ToString();
     }
-    public static string DisplayBounds(IntPtr hwnd) {
+    static Monitor WindowMonitor(IntPtr hwnd) {
         Monitor info=new Monitor();
         info.Size=Marshal.SizeOf(typeof(Monitor));
         if (!GetMonitorInfoW(MonitorFromWindow(hwnd,2),ref info)) throw new Exception("Cannot inspect monitor");
-        return info.Area.ToString();
+        return info;
+    }
+    public static string DisplayBounds(IntPtr hwnd) { return WindowMonitor(hwnd).Area.ToString(); }
+    public static string WorkBounds(IntPtr hwnd) { return WindowMonitor(hwnd).Work.ToString(); }
+    public static bool IsWorkAreaCentered(IntPtr hwnd,int tolerance) {
+        Bounds r;
+        if (!GetWindowRect(hwnd,out r)) throw new Exception("Cannot inspect app window");
+        Bounds work=WindowMonitor(hwnd).Work;
+        return Math.Abs((long)r.Left+r.Right-work.Left-work.Right)<=2L*tolerance &&
+            Math.Abs((long)r.Top+r.Bottom-work.Top-work.Bottom)<=2L*tolerance;
+    }
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hwnd,IntPtr after,int x,int y,int width,int height,uint flags);
+    public static string MoveWithinWorkArea(IntPtr hwnd) {
+        Bounds r;
+        if (!GetWindowRect(hwnd,out r)) throw new Exception("Cannot inspect app window");
+        Bounds work=WindowMonitor(hwnd).Work;
+        int width=r.Right-r.Left,height=r.Bottom-r.Top;
+        int x=Math.Max(work.Left,Math.Min(work.Right-width,r.Left+31));
+        int y=Math.Max(work.Top,Math.Min(work.Bottom-height,r.Top+23));
+        if (!SetWindowPos(hwnd,IntPtr.Zero,x,y,0,0,0x15)) throw new Exception("Cannot move the isolated app window");
+        r.Left=x;r.Top=y;r.Right=x+width;r.Bottom=y+height;
+        return r.ToString();
     }
     public static void Key(IntPtr hwnd,uint code) {
         // Directed at this test window only. Never send global input.
@@ -178,6 +236,8 @@ public static class ShengyuSmokeWindow {
         PostMessageW(hwnd,0x100,(IntPtr)code,(IntPtr)scan);
         PostMessageW(hwnd,0x101,(IntPtr)code,(IntPtr)(scan|unchecked((int)0xc0000000)));
     }
+    [DllImport("user32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+    public static extern int GetWindowTextW(IntPtr hwnd, System.Text.StringBuilder buffer, int size);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hwnd,int cmd);
     [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hwnd,uint msg,IntPtr w,IntPtr l);
@@ -202,6 +262,11 @@ public static class ShengyuSmokeWindow {
             Start-Sleep -Milliseconds 100
         }
         if (![ShengyuSmokeWindow]::IsWindowVisible($window)) { throw 'Primary window is not visible' }
+        $title = [Text.StringBuilder]::new(128)
+        [void][ShengyuSmokeWindow]::GetWindowTextW($window,$title,$title.Capacity)
+        $appName = -join ([char[]]@(0x58f0,0x5c7f,0x97f3,0x4e50))
+        if ($title.ToString() -cne $appName) { throw "Unexpected window title $title" }
+        Write-Host 'PASS native window title'
         Test-ShengyuWindow $window
         [void][ShengyuSmokeWindow]::ShowWindowAsync($window,0)
         for ($n = 0; $n -lt 50 -and [ShengyuSmokeWindow]::IsWindowVisible($window); $n++) {
@@ -237,9 +302,11 @@ try {
     if (!(Test-FixtureSaved $profileRoot)) { throw 'Unicode audio and sidecar import failed' }
     $screens = @('home','now')
     if ($AllScreens) {
-        $screens += @('fullscreen','sleeve','douyin','daily','dailysongs','stories','latest','report','radio','settings','charts',
+        $screens += @('fullscreen','sleeve','mini','browse','douyin','daily','dailysongs','stories','latest','report','radio','settings','charts',
             'time','favorites','search','searchbox','versions','lyrics','queue','menu','poster',
-            'eq','mv','artist','album','lightmenu','light')
+            'eq','mv','artist','album','new','metadata','light','lightnow','lightfullscreen','lightsleeve',
+            'lightmini','lightbrowse','lightversions','lightlyrics','lightqueue','lightmenu','lightposter',
+            'lighteq','lightmv','lightsearchbox','lightnew','lightmetadata','lightsettings')
     }
     foreach ($screen in $screens) { Invoke-ShengyuScreen $screen }
     if (!(Test-FixtureSaved $profileRoot)) { throw 'Restart did not retain the imported track' }

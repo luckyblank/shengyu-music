@@ -8,6 +8,7 @@ AllowRootDirInstall false
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
 !include "x64.nsh"
+!include "Win\COM.nsh"
 !include "FileFunc.nsh"
 !ifndef APP_VERSION
     !error "Use scripts\build-installer.ps1 to build the installer"
@@ -17,13 +18,14 @@ AllowRootDirInstall false
 !define APP_EXE "shengyu.exe"
 !define UNINSTALLER "Uninstall-Shengyu.exe"
 !define APP_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\ShengyuMusicRust"
-!define SHORTCUT "声屿音乐 · 夜航.lnk"
+!define SHORTCUT "${APP_NAME}.lnk"
+!define LEGACY_SHORTCUT "${APP_NAME} · 夜航.lnk"
 !define LINK "https://github.com/luckyblank/shengyu-music"
 
 Name "${APP_NAME}"
 OutFile "${OUTPUT_FILE}"
 InstallDir "$LOCALAPPDATA\Programs\Shengyu Music"
-BrandingText "声屿音乐  ·  夜航    ${APP_VERSION}"
+BrandingText "${APP_NAME}  ${APP_VERSION}"
 VIProductVersion "${APP_VERSION}.0"
 VIAddVersionKey /LANG=2052 "ProductName" "${APP_NAME}"
 VIAddVersionKey /LANG=2052 "ProductVersion" "${APP_VERSION}"
@@ -38,7 +40,7 @@ VIAddVersionKey /LANG=2052 "CompanyName" "声屿音乐"
 !define MUI_WELCOMEFINISHPAGE_BITMAP_STRETCH "FitControl"
 !define MUI_ABORTWARNING
 !define MUI_WELCOMEPAGE_TITLE "欢迎安装声屿音乐"
-!define MUI_WELCOMEPAGE_TEXT "声屿音乐 · 夜航  ${APP_VERSION}$\r$\n$\r$\n点击“下一步”选择安装目录和快捷方式。$\r$\n$\r$\n升级前，请先退出正在运行的声屿音乐。你的曲库、歌词和播放记录会保留。"
+!define MUI_WELCOMEPAGE_TEXT "${APP_NAME}  ${APP_VERSION}$\r$\n$\r$\n点击“下一步”选择安装目录和快捷方式。$\r$\n$\r$\n升级前，请先退出正在运行的声屿音乐。你的曲库、歌词和播放记录会保留。"
 !insertmacro MUI_PAGE_WELCOME
 !define MUI_DIRECTORYPAGE_TEXT_TOP "输入安装路径，或点击“浏览”选择文件夹。$\r$\n请使用当前用户可写的独立目录。"
 !define MUI_PAGE_CUSTOMFUNCTION_LEAVE CheckDirectory
@@ -102,6 +104,81 @@ Function CheckDirectory
   SetErrorLevel 0
 FunctionEnd
 
+; Only migrate or remove links registered by this installation. A shortcut
+; with the same name can point to the Electron build or to another program.
+Var LinkFile
+Var LinkTarget
+!macro DefineLinkReader Prefix
+Function ${Prefix}ReadLinkTarget
+  StrCpy $LinkTarget ""
+  IfFileExists "$LinkFile" 0 done
+  !insertmacro ComHlpr_CreateInProcInstance ${CLSID_ShellLink} ${IID_IShellLink} r0 ""
+  ${If} $0 P<> 0
+    ${IUnknown::QueryInterface} $0 '("${IID_IPersistFile}",.r1)'
+    ${If} $1 P<> 0
+      ${IPersistFile::Load} $1 '("$LinkFile",0).r2'
+      ${If} $2 = 0
+        ${IShellLink::GetPath} $0 '(.r3,${NSIS_MAX_STRLEN},0,0).r2'
+        ${If} $2 = 0
+          StrCpy $LinkTarget $3
+        ${EndIf}
+      ${EndIf}
+      ${IUnknown::Release} $1 ""
+    ${EndIf}
+    ${IUnknown::Release} $0 ""
+  ${EndIf}
+  done:
+FunctionEnd
+!macroend
+!insertmacro DefineLinkReader ""
+!insertmacro DefineLinkReader "un."
+
+!macro UpgradeShortcut Folder Flag
+  ReadRegDWORD $4 HKCU "${APP_KEY}" "${Flag}"
+  ${If} $4 = 1
+    StrCpy $LinkFile "${Folder}\${LEGACY_SHORTCUT}"
+    Call ReadLinkTarget
+    ${If} $LinkTarget == "$INSTDIR\${APP_EXE}"
+      StrCpy $LinkFile "${Folder}\${SHORTCUT}"
+      ${IfNot} ${FileExists} "$LinkFile"
+        Rename "${Folder}\${LEGACY_SHORTCUT}" "$LinkFile"
+      ${Else}
+        Call ReadLinkTarget
+        ${If} $LinkTarget == "$INSTDIR\${APP_EXE}"
+          Delete "${Folder}\${LEGACY_SHORTCUT}"
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+!macro AddShortcut Folder Flag
+  ${If} $NoLinks != "yes"
+  ${AndIfNot} ${FileExists} "${Folder}\${SHORTCUT}"
+    ClearErrors
+    CreateShortcut "${Folder}\${SHORTCUT}" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\shengyu.ico"
+    ${IfNot} ${Errors}
+      WriteRegDWORD HKCU "${APP_KEY}" "${Flag}" 1
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+!macro RemoveShortcut Folder Flag
+  ReadRegDWORD $4 HKCU "${APP_KEY}" "${Flag}"
+  ${If} $4 = 1
+    StrCpy $LinkFile "${Folder}\${SHORTCUT}"
+    Call un.ReadLinkTarget
+    ${If} $LinkTarget == "$INSTDIR\${APP_EXE}"
+      Delete "$LinkFile"
+    ${EndIf}
+    StrCpy $LinkFile "${Folder}\${LEGACY_SHORTCUT}"
+    Call un.ReadLinkTarget
+    ${If} $LinkTarget == "$INSTDIR\${APP_EXE}"
+      Delete "$LinkFile"
+    ${EndIf}
+  ${EndIf}
+!macroend
+
 Section "声屿音乐主程序" Core
   SectionIn RO
   Call CheckDirectory
@@ -109,10 +186,21 @@ Section "声屿音乐主程序" Core
   SetOutPath "$INSTDIR"
   IfErrors writeFailed
   IfFileExists "$INSTDIR\${APP_EXE}" 0 copyFiles
-    ClearErrors
-    FileOpen $0 "$INSTDIR\${APP_EXE}" a
-    IfErrors locked
-    FileClose $0
+    ; Windows can briefly retain the image after the player exits. Retry for
+    ; up to two seconds, leaving the installed files untouched if still in use.
+    StrCpy $1 20
+    probe:
+      ClearErrors
+      FileOpen $0 "$INSTDIR\${APP_EXE}" a
+      IfErrors 0 opened
+      ${If} $1 = 0
+        Goto locked
+      ${EndIf}
+      IntOp $1 $1 - 1
+      Sleep 100
+      Goto probe
+    opened:
+      FileClose $0
   copyFiles:
   ClearErrors
   File "/oname=${APP_EXE}" "${APP_FILE}"
@@ -121,7 +209,7 @@ Section "声屿音乐主程序" Core
   WriteUninstaller "$INSTDIR\${UNINSTALLER}"
   IfErrors writeFailed
 
-  WriteRegStr HKCU "${APP_KEY}" "DisplayName" "${APP_NAME} · 夜航"
+  WriteRegStr HKCU "${APP_KEY}" "DisplayName" "${APP_NAME}"
   WriteRegStr HKCU "${APP_KEY}" "DisplayVersion" "${APP_VERSION}"
   WriteRegStr HKCU "${APP_KEY}" "Publisher" "${APP_NAME}"
   WriteRegStr HKCU "${APP_KEY}" "InstallLocation" "$INSTDIR"
@@ -133,6 +221,10 @@ Section "声屿音乐主程序" Core
   WriteRegDWORD HKCU "${APP_KEY}" "NoRepair" 1
   WriteRegDWORD HKCU "${APP_KEY}" "EstimatedSize" ${SIZE_KB}
   IfErrors writeFailed
+  ${If} $Previous == $INSTDIR
+    !insertmacro UpgradeShortcut "$SMPROGRAMS" "StartLink"
+    !insertmacro UpgradeShortcut "$DESKTOP" "DesktopLink"
+  ${EndIf}
   Goto done
 
   locked:
@@ -147,17 +239,11 @@ Section "声屿音乐主程序" Core
 SectionEnd
 
 Section "开始菜单快捷方式" StartLink
-  ${If} $NoLinks != "yes"
-    CreateShortcut "$SMPROGRAMS\${SHORTCUT}" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\shengyu.ico"
-    WriteRegDWORD HKCU "${APP_KEY}" "StartLink" 1
-  ${EndIf}
+  !insertmacro AddShortcut "$SMPROGRAMS" "StartLink"
 SectionEnd
 
 Section "桌面快捷方式" DesktopLink
-  ${If} $NoLinks != "yes"
-    CreateShortcut "$DESKTOP\${SHORTCUT}" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\shengyu.ico"
-    WriteRegDWORD HKCU "${APP_KEY}" "DesktopLink" 1
-  ${EndIf}
+  !insertmacro AddShortcut "$DESKTOP" "DesktopLink"
 SectionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
@@ -182,14 +268,8 @@ Section "Uninstall"
     SetErrorLevel 3
     Abort
   ${EndIf}
-  ReadRegDWORD $1 HKCU "${APP_KEY}" "StartLink"
-  ${If} $1 == 1
-    Delete "$SMPROGRAMS\${SHORTCUT}"
-  ${EndIf}
-  ReadRegDWORD $1 HKCU "${APP_KEY}" "DesktopLink"
-  ${If} $1 == 1
-    Delete "$DESKTOP\${SHORTCUT}"
-  ${EndIf}
+  !insertmacro RemoveShortcut "$SMPROGRAMS" "StartLink"
+  !insertmacro RemoveShortcut "$DESKTOP" "DesktopLink"
   DeleteRegKey HKCU "${APP_KEY}"
   Delete "$INSTDIR\shengyu.ico"
   Delete "$INSTDIR\${UNINSTALLER}"

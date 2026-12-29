@@ -22,6 +22,7 @@ mod search;
 mod stats;
 mod streaming;
 mod views;
+mod vinyl;
 
 use art::*;
 use desktop::{Action, Desktop};
@@ -45,6 +46,7 @@ struct Player {
     instance: Option<instance::Instance>,
     requested_capture: bool,
     capture_fullscreen: bool,
+    capture_browse: bool,
     closing: bool,
 }
 fn main() -> eframe::Result<()> {
@@ -66,16 +68,20 @@ fn main() -> eframe::Result<()> {
     };
     let capture = std::env::var_os("SHENGYU_CAPTURE").map(PathBuf::from);
     let screen = std::env::var("SHENGYU_SCREEN").unwrap_or_default();
+    let scene = screen.strip_prefix("light").unwrap_or(&screen).to_owned();
+    let mini = capture.is_some() && scene == "mini";
     let viewport = ViewportBuilder::default()
-        .with_inner_size([1320., 880.])
+        .with_inner_size(if mini { [540., 150.] } else { [1320., 880.] })
         .with_min_inner_size([480., 134.])
         .with_decorations(false)
         .with_icon(logo())
         .with_drag_and_drop(true);
     eframe::run_native(
-        "声屿音乐 · 夜航",
+        "声屿音乐",
         eframe::NativeOptions {
             viewport,
+            // Windows uses the monitor work area in Desktop::new.
+            centered: !cfg!(target_os = "windows"),
             ..Default::default()
         },
         Box::new(move |cc| {
@@ -90,7 +96,8 @@ fn main() -> eframe::Result<()> {
             let art = Art::new(ctx);
             let mut app = Music::new();
             if capture.is_some() {
-                app.page = match screen.as_str() {
+                app.s.light = screen.starts_with("light");
+                app.page = match scene.as_str() {
                     "daily" => Page::Daily,
                     "dailysongs" => {
                         app.discovery.daily_tab = 5;
@@ -105,7 +112,7 @@ fn main() -> eframe::Result<()> {
                         Page::Home
                     }
                     "report" => Page::Report,
-                    "now" | "fullscreen" => Page::Now,
+                    "now" | "browse" | "fullscreen" => Page::Now,
                     "sleeve" => {
                         app.discovery.sleeve_mode = true;
                         Page::Now
@@ -114,11 +121,14 @@ fn main() -> eframe::Result<()> {
                         app.playlist = views::DOUYIN_LIST;
                         Page::Playlist
                     }
-                    "lightmenu" => {
-                        app.s.light = true;
+                    "new" => {
+                        app.show(Panel::New);
+                        Page::Library
+                    }
+                    "metadata" => {
                         app.target = app.current().id.clone();
-                        app.show(Panel::Menu);
-                        Page::Charts
+                        app.show(Panel::Metadata);
+                        Page::Library
                     }
                     "library" => Page::Library,
                     "radio" => Page::Radio,
@@ -151,7 +161,7 @@ fn main() -> eframe::Result<()> {
                     "menu" => {
                         app.target = app.current().id.clone();
                         app.show(Panel::Menu);
-                        Page::Library
+                        Page::Charts
                     }
                     "poster" => {
                         app.show_poster(&app.current().id.clone());
@@ -162,10 +172,6 @@ fn main() -> eframe::Result<()> {
                         Page::Settings
                     }
                     "mv" => Page::Mv,
-                    "light" => {
-                        app.s.light = true;
-                        Page::Home
-                    }
                     "artist" => {
                         app.artist = app.current().artist.clone();
                         Page::Artist
@@ -191,11 +197,12 @@ fn main() -> eframe::Result<()> {
                 last_update: Instant::now(),
                 capture,
                 frames: 0,
-                mini: false,
+                mini,
                 hidden: false,
                 instance,
                 requested_capture: false,
-                capture_fullscreen: screen == "fullscreen",
+                capture_fullscreen: scene == "fullscreen",
+                capture_browse: scene == "browse",
                 closing: false,
             }))
         }),
@@ -304,6 +311,24 @@ impl Player {
     }
 }
 impl eframe::App for Player {
+    fn raw_input_hook(&mut self, _ctx: &Context, input: &mut RawInput) {
+        if self.capture.is_none() {
+            return;
+        }
+        // Keep smoke captures independent of the desktop pointer and key presses.
+        input
+            .events
+            .retain(|e| matches!(e, Event::Screenshot { .. }));
+        // Exercise the real scroll path without changing playback position.
+        if self.capture_browse && self.frames == 4 {
+            input.events.push(Event::PointerMoved(pos2(930., 550.)));
+            input.events.push(Event::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                delta: vec2(0., -135.),
+                modifiers: Modifiers::NONE,
+            });
+        }
+    }
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.frames += 1;
         for action in self.desktop.poll() {
@@ -399,7 +424,8 @@ impl eframe::App for Player {
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
             let bounds = ctx.screen_rect();
             let painter = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::new("dropzone")));
-            painter.rect_filled(bounds, 0, Color32::from_black_alpha(196));
+            let palette = Palette::new(self.app.s.light);
+            painter.rect_filled(bounds, 0, palette.panel.gamma_multiply(0.93));
             painter.rect_stroke(
                 bounds.shrink(18.),
                 18,
@@ -411,7 +437,7 @@ impl eframe::App for Player {
                 Align2::CENTER_CENTER,
                 "松开即可导入音乐文件、文件夹或 LRC 歌词",
                 FontId::proportional(23.),
-                Color32::WHITE,
+                palette.ink,
             );
         }
         if let Some(path) = self.capture.as_ref() {
@@ -464,12 +490,9 @@ impl eframe::App for Player {
 
 fn draw_window(ctx: &Context, app: &mut Music, art: &Art, compact: bool) -> (bool, bool) {
     let p = Palette::new(app.s.light);
-    if ctx.style().visuals.dark_mode == app.s.light {
-        ctx.set_visuals(if app.s.light {
-            Visuals::light()
-        } else {
-            Visuals::dark()
-        })
+    let style = ctx.style();
+    if style.visuals.dark_mode == p.light || style.visuals.window_fill != p.dialog() {
+        ctx.set_visuals(p.visuals());
     }
     let mut mini = false;
     let mut hide = false;
@@ -487,31 +510,35 @@ fn draw_window(ctx: &Context, app: &mut Music, art: &Art, compact: bool) -> (boo
                 vec2(1440., 960.)
             };
             let canvas = Rect::from_center_size(view.center(), target);
-            let layer = LayerId::new(Order::Middle, Id::new("app"));
+            // Register the transformed canvas for hit testing. A bare Ui on a
+            // custom layer receives clicks, but ScrollArea asks layer_id_at
+            // before accepting wheel or touchpad input.
+            let area = Area::new(Id::new("app"))
+                .order(Order::Middle)
+                .fixed_pos(Pos2::ZERO)
+                .default_size(target)
+                .constrain(false)
+                .fade_in(false)
+                .sense(Sense::hover());
             ctx.set_transform_layer(
-                layer,
+                area.layer(),
                 emath::TSTransform::from_translation(canvas.min.to_vec2()),
             );
-            let mut base = Ui::new(
-                ctx.clone(),
-                layer.id,
-                UiBuilder::new()
-                    .layer_id(layer)
-                    .max_rect(Rect::from_min_size(Pos2::ZERO, target)),
-            );
-            base.set_clip_rect(base.max_rect());
-            let mut screen = views::View {
-                ui: &mut base,
-                app,
-                art,
-                p,
-            };
-            if compact {
-                screen.mini(&mut mini)
-            } else {
-                screen.draw(&mut mini, &mut hide)
-            }
+            area.show(ctx, |ui| {
+                ui.set_max_size(target);
+                ui.set_min_size(target);
+                ui.set_clip_rect(Rect::from_min_size(Pos2::ZERO, target));
+                let mut screen = views::View { ui, app, art, p };
+                if compact {
+                    screen.mini(&mut mini)
+                } else {
+                    screen.draw(&mut mini, &mut hide)
+                }
+            });
         });
+    if p.light != app.s.light {
+        ctx.request_discard("refresh the player and any open popups in the new theme");
+    }
     (mini, hide)
 }
 #[cfg(test)]

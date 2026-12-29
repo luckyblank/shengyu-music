@@ -105,17 +105,17 @@ fn preview(ui: &Ui, art: &Art, p: Palette, x: f32, y: f32, light: bool, selected
         2,
         if light { rgb(0xc9c6be) } else { rgb(0x59606c) },
     );
-    if light {
-        rect(ui, area(x + 43.0, y + 31.0, 89.0, 43.0), 5, rgb(0xe7d9c1));
-    } else {
-        art::crop(
-            ui,
-            &art.mercury,
-            area(x + 43.0, y + 31.0, 89.0, 43.0),
-            area(0.15, 0.06, 0.85, 0.87),
-            5,
-        );
-    }
+    art::crop(
+        ui,
+        art.backdrop(ui.ctx(), light),
+        area(x + 43.0, y + 31.0, 89.0, 43.0),
+        if light {
+            area(0., 0.16, 1., 0.84)
+        } else {
+            area(0.15, 0.06, 0.85, 0.87)
+        },
+        5,
+    );
     for i in 0..3 {
         art.tile(
             ui,
@@ -465,7 +465,7 @@ pub fn settings(ui: &mut Ui, art: &Art, p: Palette, app: &mut Music) {
         },
     );
     let preview = area(282.0, 663.0, 322.0, 67.0);
-    rect(ui, preview, 8, rgb(0x171b22));
+    rect(ui, preview, 8, p.raised);
     let position = app.lyric_time();
     let lyric = app
         .lyrics
@@ -479,11 +479,7 @@ pub fn settings(ui: &mut Ui, art: &Art, p: Palette, app: &mut Music) {
         preview,
         &lyric,
         19.0,
-        Color32::from_rgb(
-            app.s.lyric_color[0],
-            app.s.lyric_color[1],
-            app.s.lyric_color[2],
-        ),
+        crate::effects::lyric_ink(p, app.s.lyric_color),
     );
     if choice(
         ui,

@@ -8,7 +8,7 @@ use crate::{
 };
 use eframe::egui::*;
 
-pub(super) fn fullscreen_button(ui: &Ui, center: Pos2) {
+pub(super) fn fullscreen_button(ui: &Ui, center: Pos2, palette: Palette) {
     let exit = fullscreen(ui.ctx());
     let r = Rect::from_center_size(center, vec2(40., 40.));
     let response = hit(ui, r);
@@ -17,12 +17,12 @@ pub(super) fn fullscreen_button(ui: &Ui, center: Pos2) {
         p.rect_filled(
             r,
             10,
-            Color32::from_white_alpha(if response.hovered() { 36 } else { 15 }),
+            palette.wash(if response.hovered() { 0.13 } else { 0.06 }),
         );
         p.rect_stroke(
             r,
             10,
-            Stroke::new(1f32, Color32::from_white_alpha(32)),
+            Stroke::new(1f32, palette.wash(0.15)),
             StrokeKind::Inside,
         );
     }
@@ -34,7 +34,7 @@ pub(super) fn fullscreen_button(ui: &Ui, center: Pos2) {
             let c = center + vec2(v * x, v * y);
             p.add(Shape::line(
                 vec![c + vec2(d * x, 0.), c, c + vec2(0., d * y)],
-                Stroke::new(1.6f32, rgb(0xdae0e6)),
+                Stroke::new(1.6f32, palette.grey),
             ));
         }
     }
@@ -50,27 +50,42 @@ pub(super) fn fullscreen_button(ui: &Ui, center: Pos2) {
     }
 }
 
+// Include the space beside the text in the scrollable region, clear of window grips.
+const LYRIC_MARGIN: f32 = 27.;
+
 #[derive(Clone, Copy)]
 struct Scene {
+    palette: Palette,
     surface: Rect,
     center: Pos2,
     radius: f32,
     column: Rect,
 }
 
+// Align the queue and lyric editor with the column they temporarily replace,
+// including on ultrawide screens where the content has a maximum width.
+pub(super) fn panel_offset(width: f32) -> Vec2 {
+    vec2((width * 0.028).min(62.) + column_width(width) * 0.5, -20.)
+}
+
+fn column_width(width: f32) -> f32 {
+    (width * 0.389).min(755.)
+}
+
 impl Scene {
-    fn new(bounds: Rect) -> Self {
+    fn new(bounds: Rect, palette: Palette) -> Self {
         let surface = Rect::from_min_max(bounds.min, bounds.max - vec2(0., 88.));
         let w = surface.width();
         let h = surface.height();
         let radius = (w * 0.171).min(h * 0.263).min(326.);
         let center = pos2(w * 0.5 - (w * 0.235).min(490.), h * 0.535);
-        let col_w = (w * 0.389).min(755.);
-        let left = w * 0.5 + (w * 0.028).min(62.);
+        let col_w = column_width(w);
+        let left = (w - col_w) * 0.5 + panel_offset(w).x;
         let top = (h * 0.146).max(108.);
         let column =
             Rect::from_min_max(pos2(left, top), pos2(left + col_w, h - (h * 0.06).min(66.)));
         Self {
+            palette,
             surface,
             center,
             radius,
@@ -80,26 +95,36 @@ impl Scene {
 
     fn backdrop(&self, ui: &Ui, art: &Art) {
         let r = self.surface;
-        let texture = art.mercury.size_vec2();
+        let light = self.palette.light;
+        let backdrop = art.backdrop(ui.ctx(), light);
+        let texture = backdrop.size_vec2();
         let scale = (r.width() / texture.x).max(r.height() / texture.y);
         let visible = r.size() / (texture * scale);
-        let min = pos2((1. - visible.x) * 0.58, (1. - visible.y) * 0.44);
+        let anchor = if light {
+            vec2(0.05, 0.62)
+        } else {
+            vec2(0.58, 0.44)
+        };
+        let min = ((Vec2::splat(1.) - visible) * anchor).to_pos2();
         let p = ui.painter();
-        p.image(
-            art.mercury.id(),
-            r,
-            Rect::from_min_size(min, visible),
-            WHITE,
-        );
-        // Dim the sky behind the lyrics while leaving the horizon visible.
+        p.image(backdrop.id(), r, Rect::from_min_size(min, visible), WHITE);
+        // The right side stays calm enough for lyrics against either horizon.
+        let (veil, opacity) = if light {
+            (rgb(0xfffcf6), [0.10, 0.48, 0.20, 0.85])
+        } else {
+            (rgb(0x040d12), [0.72, 0.88, 0.67, 0.85])
+        };
         let mut m = Mesh::default();
         for (point, alpha) in [
-            (r.left_top(), 183),
-            (r.right_top(), 224),
-            (r.left_bottom(), 170),
-            (r.right_bottom(), 217),
-        ] {
-            m.colored_vertex(point, Color32::from_rgba_unmultiplied(4, 13, 18, alpha));
+            r.left_top(),
+            r.right_top(),
+            r.left_bottom(),
+            r.right_bottom(),
+        ]
+        .into_iter()
+        .zip(opacity)
+        {
+            m.colored_vertex(point, veil.gamma_multiply(alpha));
         }
         m.add_triangle(0, 1, 2);
         m.add_triangle(2, 1, 3);
@@ -108,21 +133,21 @@ impl Scene {
 
     fn header(&self, ui: &Ui, art: &Art, sleeve: &mut bool) -> bool {
         let w = self.surface.width();
+        let p = self.palette;
         if fullscreen(ui.ctx()) {
-            fullscreen_button(ui, pos2(52., 45.));
+            fullscreen_button(ui, pos2(52., 45.), p);
             return false;
         }
         let back = hit(ui, area(28., 21., 104., 48.));
         if back.hovered() {
-            rect(ui, back.rect, 14, Color32::from_white_alpha(20));
+            rect(ui, back.rect, 14, p.wash(0.08));
         }
-        art.icon(ui, "chevron-down", 57., 45., 23., WHITE);
-        label(ui, 83., 45., "收起", 15., WHITE);
+        art.icon(ui, "chevron-down", 57., 45., 23., p.ink);
+        label(ui, 83., 45., "收起", 15., p.ink);
         window_grip(ui, area(136., 0., w - 474., 87.), true);
         for x in [w / 2. - 48., w / 2. - 43.] {
             for y in [40., 45., 50.] {
-                ui.painter()
-                    .circle_filled(pos2(x, y), 1.25, Color32::from_white_alpha(165));
+                ui.painter().circle_filled(pos2(x, y), 1.25, p.grey);
             }
         }
         middle(
@@ -130,12 +155,12 @@ impl Scene {
             area(w / 2. - 35., 21., 84., 48.),
             "正在播放",
             15.,
-            WHITE,
+            p.ink,
         );
         let mode = area(w - 324., 25., 116., 40.);
         let b = hit(ui, mode);
         if b.hovered() {
-            rect(ui, mode, 12, Color32::from_white_alpha(19))
+            rect(ui, mode, 12, p.wash(0.08))
         }
         art.icon(
             ui,
@@ -143,7 +168,7 @@ impl Scene {
             w - 303.,
             45.,
             18.,
-            rgb(0xc8d0d4),
+            p.grey,
         );
         label(
             ui,
@@ -155,23 +180,20 @@ impl Scene {
                 "封面模式"
             },
             15.,
-            rgb(0xd9dee1),
+            p.grey,
         );
         if b.clicked() {
             *sleeve = !*sleeve
         }
-        ui.painter().vline(
-            w - 201.,
-            36.0..=54.,
-            Stroke::new(1f32, Color32::from_white_alpha(52)),
-        );
-        fullscreen_button(ui, pos2(w - 166., 45.));
-        window_buttons(ui, art, 45., rgb(0xe4e7ee));
+        ui.painter()
+            .vline(w - 201., 36.0..=54., Stroke::new(1f32, p.wash(0.22)));
+        fullscreen_button(ui, pos2(w - 166., 45.), p);
+        window_buttons(ui, art, 45., p.ink);
         back.on_hover_text("收起 (N)").clicked()
     }
 
     fn background_drag(&self, ui: &Ui) {
-        let c = self.column.expand(8.);
+        let c = self.column.expand2(vec2(LYRIC_MARGIN + 8., 8.));
         let h = self.surface.height();
         let w = self.surface.width();
         // Only passive background and artwork. No drag can begin on the
@@ -203,45 +225,31 @@ impl Scene {
             .ctx()
             .animate_bool_with_time(ui.id().with("show-sleeve"), sleeve, 0.3);
         let vinyl = c + vec2(r * 0.39 * cover, 0.);
-        for i in (1..=10).rev() {
-            p.circle_filled(
-                vinyl + vec2(0., r * 0.046),
-                r + i as f32 * 2.3,
-                Color32::from_black_alpha(15),
-            );
-        }
-        p.circle_filled(vinyl, r + 10., Color32::from_white_alpha(6));
-        p.circle_stroke(
-            vinyl,
-            r + 10.,
-            Stroke::new(1f32, Color32::from_white_alpha(32)),
-        );
         art.record(ui, texture, vinyl.x, vinyl.y, r, seconds);
-        p.circle_stroke(vinyl, r, Stroke::new(1.4f32, rgb(0x101014)));
         if cover > 0. {
             let size = vec2(1.97 * r, 1.97 * r) * cover;
             let face = Rect::from_center_size(c - vec2(r * 0.32, 0.), size);
             p.rect_filled(
                 face.translate(vec2(6., 7.)),
                 10,
-                Color32::from_black_alpha(88),
+                Color32::from_black_alpha(if self.palette.light { 35 } else { 88 }),
             );
             photo(ui, texture, face, 9);
             p.rect_stroke(
                 face,
                 9,
-                Stroke::new(1f32, Color32::from_white_alpha(29)),
+                Stroke::new(1f32, self.palette.wash(0.11)),
                 StrokeKind::Inside,
             );
         }
         if !sleeve && cover < 0.05 {
-            tonearm(ui, c, r, playing)
+            tonearm(ui, c, r, playing, self.palette)
         }
     }
 }
 
 // The pivot stays fixed while the stylus settles onto the outer grooves.
-fn tonearm(ui: &Ui, center: Pos2, r: f32, playing: bool) {
+fn tonearm(ui: &Ui, center: Pos2, r: f32, playing: bool, palette: Palette) {
     let p = ui.painter();
     let f = ui
         .ctx()
@@ -249,7 +257,11 @@ fn tonearm(ui: &Ui, center: Pos2, r: f32, playing: bool) {
     let pivot = center + vec2(0.09, -1.39) * r;
     let turn = emath::Rot2::from_angle(-0.13 + 0.60 * f);
     let local = |x: f32, y: f32| pivot + turn * vec2(x * r, y * r);
-    let metal = rgb(0xf7ebdc);
+    let (metal, base, tip) = if palette.light {
+        (rgb(0xb4bac1), rgb(0x53585f), rgb(0x60656d))
+    } else {
+        (rgb(0xf7ebdc), rgb(0x7c7774), rgb(0xc4b9af))
+    };
     let mut path = vec![pivot, local(0.39, 0.43)];
     for i in 1..=10 {
         let t = i as f32 / 10.;
@@ -261,8 +273,12 @@ fn tonearm(ui: &Ui, center: Pos2, r: f32, playing: bool) {
     }
     path.push(local(0.835, 0.58));
     for (offset, width, color) in [
-        (vec2(4., 7.), 0.047, Color32::from_black_alpha(80)),
-        (vec2(0., 0.), 0.034, rgb(0x7c7774)),
+        (
+            vec2(3., 5.),
+            0.043,
+            Color32::from_black_alpha(if palette.light { 29 } else { 80 }),
+        ),
+        (vec2(0., 0.), 0.034, base),
         (vec2(-0.4, -1.), 0.024, metal),
         (vec2(0., -1.5), 0.009, WHITE),
     ] {
@@ -272,17 +288,17 @@ fn tonearm(ui: &Ui, center: Pos2, r: f32, playing: bool) {
         ));
     }
     for (rad, col) in [
-        (0.089, Color32::from_white_alpha(30)),
-        (0.056, rgb(0x87837f)),
+        (0.089, palette.wash(0.19)),
+        (0.056, base),
         (0.048, metal),
-        (0.025, rgb(0xb4aaa2)),
+        (0.025, tip),
         (0.013, WHITE),
     ] {
         p.circle_filled(pivot, r * rad, col);
     }
     for (a, b, width, color) in [
         (0.727, 0.855, 0.034, metal),
-        (0.809, 0.857, 0.031, rgb(0xc4b9af)),
+        (0.809, 0.857, 0.031, tip),
         (0.852, 0.875, 0.025, rgb(0xe07d60)),
     ] {
         let point = |x: f32, d: f32| local(x, 0.53 + (x - 0.57) * 0.19 + d);
@@ -305,7 +321,8 @@ impl View<'_> {
         let a = self.art;
         let app = &mut *self.app;
         let t = app.current().clone();
-        let scene = Scene::new(ui.max_rect());
+        let p = self.p;
+        let scene = Scene::new(ui.max_rect(), p);
         scene.backdrop(ui, a);
         if scene.header(ui, a, &mut app.discovery.sleeve_mode) {
             app.back()
@@ -319,17 +336,31 @@ impl View<'_> {
             app.audio.playing(),
             app.discovery.sleeve_mode,
         );
+        if matches!(app.panel, Panel::Queue | Panel::Lyrics) {
+            return;
+        }
         let c = scene.column;
         let x = c.left();
         let y = c.top();
-        let muted = rgb(0xb7c1c7);
+        let muted = if p.light {
+            rgb(0x48515c)
+        } else {
+            rgb(0xb7c1c7)
+        };
         let title_size = if t.title.chars().count() > 13 {
             33.
         } else {
             42.
         };
-        let title = shorten(&t.title, ((c.width() - 12.) / title_size) as usize);
-        if title != t.title {
+        let (_, truncated) = fitted_text(
+            ui,
+            pos2(x, y + 24.),
+            c.width(),
+            &t.title,
+            FontId::new(title_size, FontFamily::Name("bold".into())),
+            p.ink,
+        );
+        if truncated {
             ui.interact(
                 area(x, y, c.width(), 52.),
                 ui.id().with("song-title"),
@@ -337,14 +368,22 @@ impl View<'_> {
             )
             .on_hover_text(&t.title);
         }
-        font(ui, x, y + 24., &title, title_size, WHITE, "bold");
-        let artist = shorten(&t.artist, 12);
-        let credits = ui.painter().text(
+        let has_album = !t.album.trim().is_empty();
+        let (credits, _) = fitted_text(
+            ui,
             pos2(x, y + 77.),
-            Align2::LEFT_CENTER,
-            &artist,
+            if has_album {
+                c.width() * 0.42
+            } else {
+                c.width()
+            },
+            &t.artist,
             FontId::proportional(18.),
-            rgb(0xffdbb5),
+            if p.light {
+                rgb(0x98432f)
+            } else {
+                rgb(0xffdbb5)
+            },
         );
         if hit(ui, credits.expand(4.))
             .on_hover_text(&t.artist)
@@ -352,26 +391,36 @@ impl View<'_> {
         {
             app.open_group(t.artist.clone(), true)
         }
-        let ax = credits.right() + 30.;
-        middle(ui, area(ax - 25., y + 63., 18., 28.), "·", 17., muted);
-        let album = shorten(&t.album, ((c.right() - ax) / 16.).max(5.) as usize);
-        let album_rect = ui.painter().text(
-            pos2(ax, y + 77.),
-            Align2::LEFT_CENTER,
-            album,
-            FontId::proportional(16.),
-            muted,
-        );
-        if !t.album.is_empty()
-            && hit(ui, album_rect.expand(3.))
+        if has_album {
+            let ax = credits.right() + 30.;
+            middle(ui, area(ax - 25., y + 63., 18., 28.), "·", 17., muted);
+            let (album_rect, _) = fitted_text(
+                ui,
+                pos2(ax, y + 77.),
+                c.right() - ax,
+                &t.album,
+                FontId::proportional(16.),
+                muted,
+            );
+            if hit(ui, album_rect.expand(3.))
                 .on_hover_text(&t.album)
                 .clicked()
-        {
-            app.open_group(t.album.clone(), false)
+            {
+                app.open_group(t.album.clone(), false)
+            }
         }
 
         let bar = area(x, y + 111., 327., 41.);
-        rect(ui, bar, 20, Color32::from_black_alpha(58));
+        rect(
+            ui,
+            bar,
+            20,
+            if p.light {
+                p.wash(0.06)
+            } else {
+                Color32::from_black_alpha(58)
+            },
+        );
         for (i, tab) in ["歌词", "接下来播放", "相似推荐", "信息"]
             .iter()
             .enumerate()
@@ -385,10 +434,14 @@ impl View<'_> {
                     ui,
                     r,
                     17,
-                    Color32::from_white_alpha(if on { 41 } else { 14 }),
+                    if on && p.light {
+                        p.panel.gamma_multiply(0.94)
+                    } else {
+                        p.wash(if on { 0.20 } else { 0.065 })
+                    },
                 );
             }
-            middle(ui, r, tab, 15., if on { WHITE } else { muted });
+            middle(ui, r, tab, 15., if on { p.ink } else { muted });
             if b.clicked() {
                 app.discovery.playing_tab = i;
             }
@@ -397,7 +450,7 @@ impl View<'_> {
             let color = if i == 0 && app.s.liked.contains(&t.id) {
                 ACC
             } else {
-                rgb(0xd2d8da)
+                p.grey
             };
             if a.ib(
                 ui,
@@ -420,6 +473,7 @@ impl View<'_> {
         let content = Rect::from_min_max(pos2(x, y + 182.), c.max);
         match app.discovery.playing_tab {
             0 if !app.lyrics.is_empty() => {
+                let content = content.expand2(vec2(LYRIC_MARGIN, 0.));
                 let mut lyrics_ui = ui.new_child(
                     UiBuilder::new()
                         .id_salt(("immersive-lyrics", &t.id))
@@ -427,14 +481,15 @@ impl View<'_> {
                         .layout(Layout::top_down(Align::Min)),
                 );
                 lyrics_ui.set_clip_rect(content);
-                lyrics_ui.style_mut().visuals = Visuals::dark();
                 if let Some(at) = effects::lyrics(
                     &mut lyrics_ui,
                     &app.lyrics,
-                    app.lyric_time(),
+                    Some(app.lyric_time()),
+                    app.offset_seconds(&t.id),
                     app.s.lyric_color,
+                    LYRIC_MARGIN,
                 ) {
-                    app.seek((at + app.offset_seconds(&t.id)).max(0.))
+                    app.seek(at)
                 }
             }
             0 => {
@@ -456,7 +511,7 @@ impl View<'_> {
                     29.,
                     muted,
                 );
-                bold(ui, x, top, prompt, 22., WHITE);
+                bold(ui, x, top, prompt, 22., p.ink);
                 let hint = if live {
                     "直播电台不提供逐句时间轴"
                 } else if !app.lrc.message.is_empty() {
@@ -474,8 +529,8 @@ impl View<'_> {
                         ui,
                         area(x, top + 78., 128., 38.),
                         "匹配歌词",
-                        Color32::from_white_alpha(33),
-                        WHITE,
+                        p.wash(0.13),
+                        p.ink,
                     ) {
                         app.open_lyrics(None);
                         app.lrc.searching = true;
@@ -487,8 +542,8 @@ impl View<'_> {
                             ui,
                             area(x + 141., top + 78., 120., 38.),
                             "重新匹配",
-                            Color32::from_white_alpha(18),
-                            WHITE,
+                            p.wash(0.07),
+                            p.ink,
                         )
                     {
                         app.retry_lyrics()
@@ -542,7 +597,7 @@ impl View<'_> {
                     let r = area(x, content.top() + i as f32 * 70., content.width(), 64.);
                     let row = hit(ui, r);
                     if row.hovered() {
-                        rect(ui, r, 10, Color32::from_white_alpha(17))
+                        rect(ui, r, 10, p.wash(0.07))
                     }
                     photo(ui, a.texture(song), area(x + 6., r.top() + 7., 50., 50.), 7);
                     bold(
@@ -551,7 +606,7 @@ impl View<'_> {
                         r.top() + 19.,
                         shorten(&song.title, 22),
                         16.,
-                        WHITE,
+                        p.ink,
                     );
                     label(
                         ui,
@@ -586,8 +641,8 @@ impl View<'_> {
                     } else {
                         "更多推荐"
                     },
-                    Color32::from_white_alpha(24),
-                    WHITE,
+                    p.wash(0.10),
+                    p.ink,
                 ) {
                     if queue {
                         app.show(Panel::Queue)
@@ -625,16 +680,16 @@ impl View<'_> {
                             shorten(value, 25)
                         },
                         17.,
-                        WHITE,
+                        p.ink,
                     );
-                    line(ui, x, top + 51., c.width(), Color32::from_white_alpha(19));
+                    line(ui, x, top + 51., c.width(), p.wash(0.12));
                 }
                 if pill(
                     ui,
                     area(x, content.top() + 345., 120., 38.),
                     "详细信息",
-                    Color32::from_white_alpha(24),
-                    WHITE,
+                    p.wash(0.10),
+                    p.ink,
                 ) {
                     app.target = t.id;
                     app.show(Panel::Metadata)

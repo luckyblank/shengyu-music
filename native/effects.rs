@@ -1,5 +1,5 @@
 //! PCM-driven visual player, local synchronized lyrics and lossless poster export.
-use crate::art::{self, Art, ACC};
+use crate::art::{self, Art, Palette, ACC};
 use crate::library::Track;
 use crate::lyrics::Sheet;
 use ab_glyph::{Font, FontArc, ScaleFont};
@@ -17,20 +17,22 @@ pub fn visual(ui: &mut Ui, art: &Art, t: &Track, spectrum: [f32; 32], seconds: f
     };
     let r = ui.max_rect();
     let paint = ui.painter();
-    let accent = [
-        art::rgb(0xff8058),
-        art::rgb(0x75dedd),
-        art::rgb(0xf0be79),
-        art::rgb(0xb296ff),
-    ][scene];
+    let palette = Palette::new(!ui.visuals().dark_mode);
+    let accent = art::rgb(
+        if palette.light {
+            [0xb63c27, 0x116c74, 0x924b14, 0x6644b2]
+        } else {
+            [0xff8058, 0x75dedd, 0xf0be79, 0xb296ff]
+        }[scene],
+    );
     let dx = (r.width() - 1440.) * 0.5;
     let dy = (r.height() - 960.) * 0.5;
     let c = pos2(464. + dx, 434. + dy);
     let level = |i: usize| spectrum[i % 32].clamp(0., 1.);
     let energy = (0..32).map(level).sum::<f32>() / 32.;
-    paint.rect_filled(r, 0, art::rgb(0x080e14));
+    paint.rect_filled(r, 0, palette.bg);
     let asset = if scene == 0 {
-        &art.mercury
+        art.backdrop(ui.ctx(), palette.light)
     } else {
         &art.cinema
     };
@@ -39,8 +41,16 @@ pub fn visual(ui: &mut Ui, art: &Art, t: &Track, spectrum: [f32; 32], seconds: f
     } else {
         art::area(0.14, (scene - 1) as f32 / 3. + 0.011, 0.70, 0.31)
     };
-    paint.image(asset.id(), r, uv, Color32::from_white_alpha(166));
-    paint.rect_filled(r, 0, Color32::from_black_alpha(135));
+    let strength = if palette.light {
+        if scene == 0 {
+            0.65
+        } else {
+            0.22
+        }
+    } else {
+        0.35
+    };
+    paint.image(asset.id(), r, uv, Color32::WHITE.gamma_multiply(strength));
     // The visualizer is driven by the same spectrum as the player, after DSP.
     // Position controls the slow orbit so pause and seek keep the scene in sync.
     match scene {
@@ -123,7 +133,11 @@ pub fn visual(ui: &mut Ui, art: &Art, t: &Track, spectrum: [f32; 32], seconds: f
                 let col = if j % 2 == 0 {
                     accent
                 } else {
-                    art::rgb(0x72dacc)
+                    if palette.light {
+                        art::rgb(0x197070)
+                    } else {
+                        art::rgb(0x72dacc)
+                    }
                 };
                 paint.add(Shape::line(
                     path,
@@ -132,7 +146,7 @@ pub fn visual(ui: &mut Ui, art: &Art, t: &Track, spectrum: [f32; 32], seconds: f
             }
         }
     }
-    paint.circle_filled(c, 202. + energy * 13., Color32::from_black_alpha(150));
+    paint.circle_filled(c, 202. + energy * 13., palette.wash(0.10));
     art.record(ui, art.texture(t), c.x, c.y, 191., seconds);
     art::label(
         ui,
@@ -148,7 +162,7 @@ pub fn visual(ui: &mut Ui, art: &Art, t: &Track, spectrum: [f32; 32], seconds: f
         359. + dy,
         &art::shorten(&t.title, 11),
         48.,
-        Color32::WHITE,
+        palette.ink,
         "serif",
     );
     art::label(
@@ -157,7 +171,7 @@ pub fn visual(ui: &mut Ui, art: &Art, t: &Track, spectrum: [f32; 32], seconds: f
         422. + dy,
         art::shorten(&t.artist, 24),
         21.,
-        Color32::from_gray(228),
+        palette.ink,
     );
     art::label(
         ui,
@@ -165,7 +179,7 @@ pub fn visual(ui: &mut Ui, art: &Art, t: &Track, spectrum: [f32; 32], seconds: f
         460. + dy,
         art::shorten(&t.album, 27),
         15.,
-        Color32::from_gray(175),
+        palette.grey,
     );
     for i in 0..32 {
         let height = 3. + level(i) * 65.;
@@ -188,7 +202,10 @@ fn current_line(lines: &[(f32, String)], time: f32) -> Option<usize> {
 struct LyricScroll {
     line: Option<usize>,
     track: u64,
-    manual_until: f64,
+    size: Vec2,
+    dragging_from_here: bool,
+    browse_until: Option<f64>,
+    recenter: bool,
 }
 
 fn lyric_key(lines: &[(f32, String)]) -> u64 {
@@ -235,7 +252,35 @@ fn line_job(
     }
     job
 }
-pub fn lyrics(ui: &mut Ui, lines: &Sheet, time: f32, color: [u8; 3]) -> Option<f32> {
+// Preserve the selected hue when it is legible. Adjust only the displayed
+// shade so switching themes never overwrites a listener's color preference.
+pub(super) fn lyric_ink(p: Palette, [r, g, b]: [u8; 3]) -> Color32 {
+    let chosen = Color32::from_rgb(r, g, b);
+    if chosen == Color32::WHITE && p.light {
+        return p.ink;
+    }
+    for step in 0..=10 {
+        let ink = chosen.lerp_to_gamma(p.ink, step as f32 / 10.);
+        let linear = eframe::egui::Rgba::from(ink);
+        let luma = 0.2126 * linear.r() + 0.7152 * linear.g() + 0.0722 * linear.b();
+        if (p.light && luma <= 0.105) || (!p.light && luma >= 0.34) {
+            return ink;
+        }
+    }
+    p.ink
+}
+
+/// Returns a playback position, including the track's user-adjusted offset.
+/// A preview of another track has no playhead and never follows the current song.
+pub fn lyrics(
+    ui: &mut Ui,
+    lines: &Sheet,
+    time: Option<f32>,
+    offset: f32,
+    color: [u8; 3],
+    margin: f32,
+) -> Option<f32> {
+    let palette = Palette::new(!ui.visuals().dark_mode);
     if lines.is_empty() {
         let r = ui.max_rect();
         ui.painter().text(
@@ -243,33 +288,65 @@ pub fn lyrics(ui: &mut Ui, lines: &Sheet, time: f32, color: [u8; 3]) -> Option<f
             Align2::CENTER_CENTER,
             "暂无同步歌词",
             FontId::proportional(18.0),
-            Color32::from_gray(135),
+            palette.grey,
         );
         return None;
     }
-    let current = lines.current(time);
+    let current = time.and_then(|t| lines.current(t));
     let id = ui.id().with("synced-lyrics-state");
-    let now = ui.input(|i| i.time);
     let key = lyric_key(lines);
+    let viewport = ui.max_rect().intersect(ui.clip_rect());
     let mut state = ui
         .ctx()
         .data_mut(|d| d.get_temp::<LyricScroll>(id))
-        .unwrap_or_default();
-    let hovered = ui.rect_contains_pointer(ui.max_rect());
-    if hovered && ui.input(|i| i.smooth_scroll_delta.y.abs() > 0.5) {
-        state.manual_until = now + 4.0;
+        .filter(|s| s.track == key)
+        .unwrap_or_else(|| LyricScroll {
+            track: key,
+            recenter: true,
+            ..Default::default()
+        });
+    let hovered = ui.rect_contains_pointer(viewport);
+    let now = ui.input(|i| {
+        if i.pointer.primary_pressed() {
+            state.dragging_from_here = hovered;
+        }
+        state.dragging_from_here &= i.pointer.primary_down();
+        let wheel = hovered && i.raw_scroll_delta.y != 0.;
+        let drag = state.dragging_from_here && i.pointer.is_decidedly_dragging();
+        if time.is_some() && (wheel || drag) {
+            state.browse_until = Some(i.time + 5.);
+        }
+        i.time
+    });
+    // While the listener is reading, changing the active cue must not pull
+    // the scrollbar back. Give them five seconds after leaving the lyrics.
+    if let Some(until) = state.browse_until {
+        if hovered || state.dragging_from_here {
+            state.browse_until = Some(now + 5.);
+        } else if now >= until {
+            state.browse_until = None;
+            state.recenter = true;
+        }
     }
-    let auto = (state.line != current || state.track != key) && now >= state.manual_until;
-    let dark = ui.visuals().dark_mode;
-    let mut active_color = Color32::from_rgb(color[0], color[1], color[2]);
-    if !dark && (color[0] as u32 * 3 + color[1] as u32 * 6 + color[2] as u32) > 1450 {
-        active_color = Color32::from_rgb(color[0] / 2, color[1] / 2, color[2] / 2)
-    }
+    let browsing = state.browse_until.is_some();
+    let auto = time.is_some()
+        && !browsing
+        && !state.dragging_from_here
+        && (state.recenter || state.line != current || state.size != viewport.size());
+    let dark = !palette.light;
+    let active_color = lyric_ink(palette, color);
     let mut seek = None;
-    let viewport = ui.max_rect().intersect(ui.clip_rect());
-    let padding = (ui.available_height() * 0.32).max(12.0);
+    let padding = if time.is_some() {
+        (ui.available_height() * 0.5 - 28.).max(0.)
+    } else {
+        12.
+    };
+    let left = margin + 12.;
+    let back = Rect::from_min_size(viewport.right_bottom() - vec2(124., 43.), vec2(108., 34.));
+    let over_back = browsing && ui.rect_contains_pointer(back);
     ScrollArea::vertical()
         .id_salt(("lyric-scroll", key))
+        .drag_to_scroll(true)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.add_space(padding);
@@ -281,34 +358,46 @@ pub fn lyrics(ui: &mut Ui, lines: &Sheet, time: f32, color: [u8; 3]) -> Option<f
                 } else {
                     Color32::from_gray(match (dark, distance <= 1) {
                         (true, true) => 179,
-                        (true, false) => 125,
-                        (false, true) => 70,
-                        _ => 110,
+                        (true, false) => 151,
+                        (false, true) => 60,
+                        _ => 85,
                     })
                 };
+                // Keep wrapping stable under the pointer when the song advances.
+                let emphasize = active && !browsing;
                 let font = FontId::new(
-                    if active { 27.0 } else { 21.0 },
-                    FontFamily::Name(if active { "bold" } else { "text" }.into()),
+                    if emphasize { 27.0 } else { 21.0 },
+                    FontFamily::Name(if emphasize { "bold" } else { "text" }.into()),
                 );
                 let split = current
                     .filter(|&n| n == index)
-                    .and_then(|i| lines.sung(i, time));
+                    .and_then(|i| lines.sung(i, time?));
                 let galley = ui.painter().layout_job(line_job(
                     text,
                     split,
                     font,
                     col,
-                    Color32::from_gray(if dark { 222 } else { 101 }),
-                    (ui.available_width() - 32.).max(40.),
+                    Color32::from_gray(if dark { 222 } else { 57 }),
+                    (ui.available_width() - left - 76.).max(40.),
                 ));
                 let h = galley.size().y.max(30.0) + 23.0;
                 let (r, response) =
                     ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
-                if response.hovered() {
+                if auto && index == current.unwrap_or(0) {
+                    response.scroll_to_me(Some(Align::Center));
+                }
+                if !r.intersects(viewport) {
+                    continue;
+                }
+                let target = (at + offset).max(0.);
+                let hover = response.hovered()
+                    && !over_back
+                    && !ui.input(|i| i.pointer.is_decidedly_dragging());
+                if hover {
                     ui.painter().rect_filled(
                         r.shrink2(vec2(0.0, 2.0)),
-                        9,
-                        Color32::from_white_alpha(7),
+                        10,
+                        palette.wash(if dark { 0.09 } else { 0.065 }),
                     );
                 }
                 let top = r.center().y - galley.size().y / 2.;
@@ -319,24 +408,84 @@ pub fn lyrics(ui: &mut Ui, lines: &Sheet, time: f32, color: [u8; 3]) -> Option<f
                 } else {
                     ((clearance + 2.) / 35.).clamp(0., 1.)
                 };
-                if opacity > 0. && r.intersects(viewport) {
+                if opacity > 0. || hover {
                     let mut painter = ui.painter().clone();
-                    painter.multiply_opacity(opacity);
-                    painter.galley(pos2(r.left() + 12., top), galley, col);
+                    if !hover {
+                        painter.multiply_opacity(opacity);
+                    }
+                    painter.galley(pos2(r.left() + left, top), galley, col);
+                    if (hover || browsing) && at.is_finite() {
+                        let tone = if hover { palette.ink } else { palette.grey };
+                        painter.text(
+                            pos2(r.right() - 12., r.center().y),
+                            Align2::RIGHT_CENTER,
+                            art::timestamp(target),
+                            FontId::proportional(13.),
+                            tone,
+                        );
+                        if hover {
+                            let tip = pos2(r.right() - 56., r.center().y);
+                            painter.add(Shape::convex_polygon(
+                                vec![
+                                    tip + vec2(-6., -5.),
+                                    tip + vec2(2., 0.),
+                                    tip + vec2(-6., 5.),
+                                ],
+                                tone,
+                                Stroke::NONE,
+                            ));
+                        }
+                    }
                 }
-                if auto && active {
-                    response.scroll_to_me(Some(Align::Center));
-                }
-                if response.on_hover_cursor(CursorIcon::PointingHand).clicked() && at.is_finite() {
-                    seek = Some(at.max(0.0));
-                    state.manual_until = 0.0;
+                if !over_back
+                    && response.on_hover_cursor(CursorIcon::PointingHand).clicked()
+                    && at.is_finite()
+                {
+                    seek = Some(target);
                 }
             }
             ui.add_space(padding);
         });
-    if auto || now >= state.manual_until {
+    if auto {
         state.line = current;
-        state.track = key;
+        state.size = viewport.size();
+        state.recenter = false;
+    }
+    let resume = if browsing {
+        let button = ui
+            .interact(back, id.with("resume"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let p = ui.painter();
+        p.rect_filled(back, 17, palette.panel);
+        p.rect_stroke(
+            back,
+            17,
+            Stroke::new(1f32, palette.line),
+            StrokeKind::Inside,
+        );
+        let ink = if button.hovered() {
+            palette.accent()
+        } else {
+            palette.ink
+        };
+        let pos = pos2(back.left() + 20., back.center().y);
+        p.circle_stroke(pos, 6., Stroke::new(1.4_f32, ink));
+        p.circle_filled(pos, 2.5, ink);
+        p.text(
+            back.center() + vec2(11., 0.),
+            Align2::CENTER_CENTER,
+            "回到当前",
+            FontId::proportional(14.),
+            ink,
+        );
+        button.clicked()
+    } else {
+        false
+    };
+    if resume || seek.is_some() {
+        state.browse_until = None;
+        state.recenter = true;
+        ui.ctx().request_repaint();
     }
     ui.ctx().data_mut(|d| d.insert_temp(id, state));
     seek
@@ -351,6 +500,7 @@ fn floating_content(
     native: bool,
 ) {
     let r = ui.max_rect();
+    let palette = Palette::new(!ui.visuals().dark_mode);
     let current = lines.current(time);
     let text = current
         .and_then(|i| lines.get(i))
@@ -379,14 +529,14 @@ fn floating_content(
             if response.hovered() {
                 ACC
             } else {
-                Color32::from_gray(148)
+                palette.grey
             },
         );
         if response.clicked() {
             *open = false;
         }
     }
-    let c = Color32::from_rgb(color[0], color[1], color[2]);
+    let c = lyric_ink(palette, color);
     let size = ((r.width() - 55.) / text.chars().count().max(1) as f32).clamp(16., 29.);
     let font = FontId::new(size, FontFamily::Name("bold".into()));
     let display = art::shorten(text, ((r.width() - 48.) / size) as usize);
@@ -397,7 +547,7 @@ fn floating_content(
         split,
         font,
         c,
-        Color32::from_gray(190),
+        palette.grey,
         f32::INFINITY,
     ));
     let start = point - galley.size() * 0.5;
@@ -406,7 +556,7 @@ fn floating_content(
         paint.galley_with_override_text_color(
             start + offset,
             galley.clone(),
-            Color32::from_black_alpha(190),
+            palette.bg.gamma_multiply(0.75),
         );
     }
     paint.galley(start, galley, c);
@@ -415,7 +565,7 @@ fn floating_content(
         Align2::CENTER_CENTER,
         art::shorten(next, ((r.width() - 50.0) / 18.0) as usize),
         FontId::proportional(18.0),
-        Color32::from_gray(164),
+        palette.grey,
     );
 }
 
@@ -446,14 +596,15 @@ pub fn floating(ctx: &Context, lines: &Sheet, time: f32, color: [u8; 3], open: &
                         floating_content(ui, lines, time, color, &mut visible, false);
                     });
             } else {
+                let palette = Palette::new(!ctx.style().visuals.dark_mode);
                 CentralPanel::default()
                     .frame(
                         Frame::new()
-                            .fill(Color32::from_black_alpha(
+                            .fill(palette.panel.gamma_multiply(
                                 if ctx.input(|i| i.pointer.hover_pos().is_some()) {
-                                    195
+                                    0.96
                                 } else {
-                                    75
+                                    0.82
                                 },
                             ))
                             .corner_radius(14)

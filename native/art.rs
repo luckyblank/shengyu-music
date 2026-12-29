@@ -17,6 +17,7 @@ pub fn area(x: f32, y: f32, w: f32, h: f32) -> Rect {
 }
 #[derive(Clone, Copy)]
 pub struct Palette {
+    pub light: bool,
     pub bg: Color32,
     pub side: Color32,
     pub ink: Color32,
@@ -39,6 +40,7 @@ impl Palette {
         }
         .map(rgb);
         Self {
+            light,
             bg,
             side,
             ink,
@@ -48,6 +50,85 @@ impl Palette {
             line,
             raised,
         }
+    }
+
+    // Keep the backdrop, window chrome and built-in popups on the same
+    // palette. Alpha is in display space, like egui's compositor.
+    pub fn scrim(self) -> Color32 {
+        if self.light {
+            rgb(0x303947).gamma_multiply(0.18)
+        } else {
+            rgb(0x03060b).gamma_multiply(0.40)
+        }
+    }
+    pub fn wash(self, amount: f32) -> Color32 {
+        self.ink.gamma_multiply(amount)
+    }
+    pub fn dialog(self) -> Color32 {
+        if self.light {
+            rgb(0xfefdfa)
+        } else {
+            rgb(0x1c1f25)
+        }
+    }
+    pub fn accent(self) -> Color32 {
+        if self.light {
+            rgb(0xb83521)
+        } else {
+            rgb(0xff927d)
+        }
+    }
+    pub fn visuals(self) -> Visuals {
+        let mut v = if self.light {
+            Visuals::light()
+        } else {
+            Visuals::dark()
+        };
+        v.panel_fill = self.bg;
+        v.window_fill = self.dialog();
+        v.window_stroke = Stroke::new(1f32, self.line);
+        v.window_corner_radius = CornerRadius::same(12);
+        v.window_highlight_topmost = false;
+        let shadow = if self.light {
+            rgb(0x273045).gamma_multiply(0.16)
+        } else {
+            Color32::from_black_alpha(115)
+        };
+        v.window_shadow = epaint::Shadow {
+            offset: [0, 10],
+            blur: 32,
+            spread: 0,
+            color: shadow,
+        };
+        v.popup_shadow = epaint::Shadow {
+            offset: [0, 4],
+            blur: 16,
+            spread: 0,
+            color: shadow,
+        };
+        v.faint_bg_color = self.raised;
+        v.extreme_bg_color = self.bg;
+        v.hyperlink_color = self.accent();
+        v.widgets.noninteractive.fg_stroke = Stroke::new(1f32, self.grey);
+        v.widgets.noninteractive.bg_fill = self.dialog();
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1f32, self.line);
+        for (widget, bg, fg) in [
+            (&mut v.widgets.inactive, self.raised, self.grey),
+            (&mut v.widgets.hovered, self.line, self.ink),
+            (&mut v.widgets.active, self.raised, self.ink),
+            (&mut v.widgets.open, self.raised, self.ink),
+        ] {
+            widget.corner_radius = CornerRadius::same(9);
+            widget.bg_fill = bg;
+            widget.weak_bg_fill = bg;
+            widget.fg_stroke = Stroke::new(1f32, fg);
+            widget.bg_stroke = Stroke::new(1f32, self.line);
+        }
+        v.widgets.active.bg_stroke = Stroke::new(1f32, self.accent());
+        v.selection.bg_fill = ACC.gamma_multiply(if self.light { 0.15 } else { 0.20 });
+        v.selection.stroke = Stroke::new(1.2f32, self.accent());
+        v.text_cursor.stroke.color = self.accent();
+        v
     }
 }
 pub fn fonts(ctx: &Context) {
@@ -166,11 +247,13 @@ impl Covers {
 
 pub struct Art {
     pub mercury: TextureHandle,
+    dawn: std::cell::OnceCell<TextureHandle>,
     pub cinema: TextureHandle,
     pub sleeves: Vec<TextureHandle>,
     pub logo: TextureHandle,
     icons: HashMap<String, TextureHandle>,
     covers: Covers,
+    vinyl: crate::vinyl::Vinyl,
 }
 fn rgba(ctx: &Context, name: &str, im: &image::RgbaImage) -> TextureHandle {
     ctx.load_texture(
@@ -179,7 +262,11 @@ fn rgba(ctx: &Context, name: &str, im: &image::RgbaImage) -> TextureHandle {
             [im.width() as usize, im.height() as usize],
             im.as_raw(),
         ),
-        TextureOptions::LINEAR,
+        if matches!(name, "album" | "cover") {
+            crate::vinyl::FILTER
+        } else {
+            TextureOptions::LINEAR
+        },
     )
 }
 macro_rules! art {
@@ -242,11 +329,24 @@ impl Art {
         Self {
             logo: load("logo", art!("icon.png")),
             mercury: load("mercury", art!("mercury.png")),
+            dawn: Default::default(),
             cinema: load("cinema", art!("cinema.png")),
             sleeves,
             icons,
             covers: Covers::default(),
+            vinyl: crate::vinyl::Vinyl::default(),
         }
+    }
+    pub fn backdrop(&self, ctx: &Context, light: bool) -> &TextureHandle {
+        if !light {
+            return &self.mercury;
+        }
+        self.dawn.get_or_init(|| {
+            let image = image::load_from_memory(art!("dawn.png"))
+                .unwrap()
+                .into_rgba8();
+            rgba(ctx, "dawn", &image)
+        })
     }
     pub fn poll_images(&mut self, ctx: &Context) {
         self.covers.poll(ctx)
@@ -256,6 +356,11 @@ impl Art {
             .as_ref()
             .and_then(|p| self.covers.get(p))
             .unwrap_or(&self.sleeves[t.art % 20])
+    }
+    pub fn button_icon(&self, name: &str, tint: Color32) -> Option<Image<'static>> {
+        self.icons
+            .get(name)
+            .map(|icon| Image::new((icon.id(), Vec2::splat(17.))).tint(tint))
     }
     pub fn icon(&self, ui: &Ui, k: &str, x: f32, y: f32, s: f32, c: Color32) {
         if let Some(tex) = self.icons.get(k) {
@@ -279,80 +384,7 @@ impl Art {
         self.record(ui, t, x, y, r, 0.)
     }
     pub fn record(&self, ui: &Ui, t: &TextureHandle, x: f32, y: f32, r: f32, position: f32) {
-        let p = ui.painter();
-        let center = pos2(x, y);
-        p.circle_filled(center, r, rgb(0x0a0a0c));
-        if r > 100. {
-            // A low-contrast, continuous reflection across the grooves.
-            let mut vinyl = Mesh::default();
-            vinyl.colored_vertex(center, rgb(0x15151a));
-            for n in 0..=192 {
-                let angle = std::f32::consts::TAU * n as f32 / 192.;
-                let light = (angle + 0.72).cos().powi(8) * 23. + (angle - 0.29).cos().powi(20) * 6.;
-                let grey = 17 + light.round() as u8;
-                vinyl.colored_vertex(
-                    center + Vec2::angled(angle) * (r - 1.5),
-                    Color32::from_rgb(grey, grey + 1, grey + 4),
-                );
-                if n > 0 {
-                    vinyl.add_triangle(0, n, n + 1)
-                }
-            }
-            p.add(vinyl);
-            for n in 0..(r * 0.18) as i32 {
-                let d = r - 6. - n as f32 * 2.2;
-                p.circle_stroke(
-                    center,
-                    d,
-                    Stroke::new(
-                        0.8f32,
-                        Color32::from_black_alpha(if n % 11 == 0 { 136 } else { 82 }),
-                    ),
-                );
-            }
-            p.circle_stroke(center, r * 0.595, Stroke::new(2f32, rgb(0x09090b)));
-            p.circle_stroke(center, r * 0.574, Stroke::new(1f32, rgb(0x46454b)));
-        } else {
-            for n in 0..(r / 2.) as usize {
-                let d = r - n as f32 * 2.;
-                p.circle_stroke(center, d, Stroke::new(0.7f32, rgb(0x303033)));
-            }
-            for a in [0.5, 3.64] {
-                for k in -24i32..24 {
-                    let u = a + k as f32 * 0.024;
-                    let v = Vec2::angled(u) * r;
-                    p.line_segment(
-                        [center, center + v],
-                        Stroke::new(
-                            r * 0.02,
-                            Color32::from_white_alpha(((24 - k.abs()) * 2) as u8),
-                        ),
-                    );
-                }
-            }
-        }
-        // A rotating circular texture keeps the stylus highlight stationary.
-        let mut mesh = Mesh::with_texture(t.id());
-        let phase = position.rem_euclid(20.) * std::f32::consts::TAU / 20.;
-        let segments = if r > 100. { 128 } else { 48 };
-        mesh.vertices.push(epaint::Vertex {
-            pos: center,
-            uv: pos2(0.5, 0.5),
-            color: WHITE,
-        });
-        for i in 0..=segments {
-            let angle = std::f32::consts::TAU * i as f32 / segments as f32;
-            mesh.vertices.push(epaint::Vertex {
-                pos: center + Vec2::angled(angle) * (r * 0.57),
-                uv: pos2(0.5, 0.5) + Vec2::angled(angle - phase) * 0.5,
-                color: WHITE,
-            });
-            if i > 0 {
-                mesh.add_triangle(0, i, i + 1)
-            }
-        }
-        p.add(mesh);
-        p.circle_filled(center, (r / 10.).min(6.), rgb(0x15161a));
+        self.vinyl.paint(ui, t, pos2(x, y), r, position);
     }
 }
 pub fn photo(ui: &Ui, t: &TextureHandle, r: Rect, round: u8) {
@@ -393,6 +425,25 @@ pub fn font(ui: &Ui, x: f32, y: f32, t: &str, size: f32, col: Color32, name: &st
         col,
     );
 }
+// Use measured glyph widths for mixed CJK and Latin song credits. An ASCII
+// character count cannot keep a wide title clear of the playback controls.
+pub fn fitted_text(
+    ui: &Ui,
+    left_center: Pos2,
+    width: f32,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) -> (Rect, bool) {
+    let mut job = text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = text::TextWrapping::truncate_at_width(width.max(1.));
+    let galley = ui.painter().layout_job(job);
+    let elided = galley.elided;
+    let rect = Align2::LEFT_CENTER.anchor_size(left_center, galley.size());
+    ui.painter().galley(rect.min, galley, color);
+    (rect, elided)
+}
+
 pub fn middle(ui: &Ui, r: Rect, t: &str, size: f32, col: Color32) {
     ui.painter().text(
         r.center(),
@@ -406,7 +457,7 @@ pub fn pill(ui: &Ui, r: Rect, t: &str, bg: Color32, c: Color32) -> bool {
     let resp = hit(ui, r);
     rect(ui, r, 21, bg);
     if resp.hovered() {
-        rect(ui, r, 21, Color32::from_white_alpha(27));
+        rect(ui, r, 21, Palette::new(!ui.visuals().dark_mode).wash(0.07));
     }
     middle(ui, r, t, 14., c);
     resp.clicked()

@@ -145,8 +145,12 @@ impl View<'_> {
                         ui,
                         area(50. + i as f32 * 121., 34., 112., 37.),
                         title,
-                        Color32::from_white_alpha(if active { 38 } else { 9 }),
-                        if active { WHITE } else { rgb(0xbbc2cb) },
+                        if active && p.light {
+                            p.panel.gamma_multiply(0.92)
+                        } else {
+                            p.wash(if active { 0.2 } else { 0.065 })
+                        },
+                        if active { p.ink } else { p.grey },
                     ) {
                         self.app.discovery.mv_scene = i;
                     }
@@ -155,7 +159,7 @@ impl View<'_> {
                 if let Some(n) = self.app.lyrics.current(at) {
                     let lyric = &self.app.lyrics[n].1;
                     let r = area(220. + dx, 761. + dy, 1000., 64.);
-                    middle(ui, r, &shorten(lyric, 40), 25., WHITE);
+                    middle(ui, r, &shorten(lyric, 40), 25., p.ink);
                     if hit(ui, r).clicked() {
                         self.app.show(Panel::Lyrics)
                     }
@@ -168,7 +172,7 @@ impl View<'_> {
                     if self.app.s.liked.contains(&id) {
                         ACC
                     } else {
-                        WHITE
+                        p.ink
                     },
                     "喜欢",
                 ) {
@@ -176,34 +180,28 @@ impl View<'_> {
                 }
                 if self
                     .art
-                    .ib(ui, "lyrics", (911. + dx, 612. + dy), 23., WHITE, "同步歌词")
+                    .ib(ui, "lyrics", (911. + dx, 612. + dy), 23., p.ink, "同步歌词")
                 {
                     self.app.show(Panel::Lyrics)
                 }
                 if self
                     .art
-                    .ib(ui, "more", (968. + dx, 612. + dy), 23., WHITE, "歌曲操作")
+                    .ib(ui, "more", (968. + dx, 612. + dy), 23., p.ink, "歌曲操作")
                 {
                     self.app.target = id;
                     self.app.show(Panel::Menu)
                 }
-                crate::now_playing::fullscreen_button(ui, pos2(width - 103., 47.));
+                crate::now_playing::fullscreen_button(ui, pos2(width - 103., 47.), p);
                 if self
                     .art
-                    .ib(ui, "close", (width - 50., 47.), 24., WHITE, "返回")
+                    .ib(ui, "close", (width - 50., 47.), 24., p.ink, "返回")
                 {
                     self.app.back()
                 }
-                let saved = self.p;
-                self.p = Palette::new(false);
                 self.player(mini);
-                self.p = saved;
                 return;
             }
-            Page::Now => {
-                self.now();
-                self.p = Palette::new(false);
-            }
+            Page::Now => self.now(),
             _ => {
                 self.sidebar();
                 match self.app.page {
@@ -391,7 +389,7 @@ impl View<'_> {
         let ui = &mut *self.ui;
         let art = self.art;
         let p = self.p;
-        let col = if self.app.page == Page::Home {
+        let col = if self.app.page == Page::Home && !p.light {
             rgb(0xe4e7ee)
         } else {
             p.grey
@@ -421,7 +419,7 @@ impl View<'_> {
             ui,
             bar,
             20,
-            if self.app.page == Page::Home {
+            if self.app.page == Page::Home && !p.light {
                 Color32::from_white_alpha(22)
             } else {
                 p.raised
@@ -439,7 +437,7 @@ impl View<'_> {
                 ui,
                 esc,
                 9,
-                Color32::from_white_alpha(if dismiss.hovered() { 43 } else { 19 }),
+                p.wash(if dismiss.hovered() { 0.16 } else { 0.08 }),
             );
             middle(ui, esc, "Esc", 13., col);
             if dismiss.on_hover_text("关闭搜索").clicked() {
@@ -532,16 +530,29 @@ impl View<'_> {
             30.,
             self.app.position(),
         );
-        bold(ui, 104., 903. + bottom, shorten(&t.title, 11), 16., p.ink);
-        label(
+        let (_, long_title) = fitted_text(
             ui,
-            104.,
-            929. + bottom,
-            shorten(&t.artist, 14),
-            13.,
+            pos2(104., 903. + bottom),
+            171.,
+            &t.title,
+            FontId::new(16., FontFamily::Name("bold".into())),
+            p.ink,
+        );
+        let (_, long_artist) = fitted_text(
+            ui,
+            pos2(104., 929. + bottom),
+            171.,
+            &t.artist,
+            FontId::proportional(13.),
             p.faint,
         );
-        if hit(ui, area(20., 878. + bottom, 265., 76.)).clicked() {
+        let song = hit(ui, area(20., 878. + bottom, 265., 76.));
+        let song = if long_title || long_artist {
+            song.on_hover_text(format!("{}\n{}", t.title, t.artist))
+        } else {
+            song
+        };
+        if song.clicked() {
             if self.app.page == Page::Now {
                 self.app.back()
             } else {
@@ -808,8 +819,22 @@ impl View<'_> {
         window_grip(ui, area(0., 101., 132., 49.), false);
         self.art
             .record(ui, self.art.texture(&t), 69., 75., 54., self.app.position());
-        bold(ui, 148., 47., shorten(&t.title, 10), 20., self.p.ink);
-        label(ui, 148., 80., shorten(&t.artist, 14), 14., self.p.grey);
+        fitted_text(
+            ui,
+            pos2(148., 47.),
+            178.,
+            &t.title,
+            FontId::new(20., FontFamily::Name("bold".into())),
+            self.p.ink,
+        );
+        fitted_text(
+            ui,
+            pos2(148., 80.),
+            178.,
+            &t.artist,
+            FontId::proportional(14.),
+            self.p.grey,
+        );
         if self
             .art
             .ib(ui, "restore", (510., 26.), 21., self.p.ink, "返回主窗口")
@@ -867,7 +892,12 @@ impl View<'_> {
         ][feature];
         let hero = area(218., 0., 1222., 463.);
         if feature == 0 {
-            crop(ui, &a.mercury, hero, area(0., 0.035, 1., 0.945), 0)
+            let uv = if p.light {
+                area(0., 0.21, 1., 0.675)
+            } else {
+                area(0., 0.035, 1., 0.945)
+            };
+            crop(ui, a.backdrop(ui.ctx(), p.light), hero, uv, 0)
         } else {
             crop(
                 ui,
@@ -876,6 +906,21 @@ impl View<'_> {
                 area(0., (feature - 1) as f32 / 3. + 0.01, 1., 0.311),
                 0,
             );
+        }
+        if p.light {
+            let mut veil = Mesh::default();
+            for (point, alpha) in [
+                (hero.left_top(), 0.86),
+                (hero.right_top(), 0.65),
+                (hero.left_bottom(), 0.76),
+                (hero.right_bottom(), 0.14),
+            ] {
+                veil.colored_vertex(point, p.bg.gamma_multiply(alpha));
+            }
+            veil.add_triangle(0, 1, 2);
+            veil.add_triangle(2, 1, 3);
+            ui.painter().add(veil);
+        } else if feature != 0 {
             for i in 0..310 {
                 rect(
                     ui,
@@ -889,23 +934,38 @@ impl View<'_> {
             let c = p.bg.gamma_multiply(i as f32 / 78.);
             rect(ui, area(218., 385. + i as f32, 1222., 1.2), 0, c)
         }
-        a.icon(ui, "wave", 292., 138., 17., rgb(0xff9772));
+        a.icon(
+            ui,
+            "wave",
+            292.,
+            138.,
+            17.,
+            if p.light { p.accent() } else { rgb(0xff9772) },
+        );
         bold(
             ui,
             312.,
             138.,
             "声屿精选    ───    VOL. 06",
             13.,
-            rgb(0xff9875),
+            if p.light { p.accent() } else { rgb(0xff9875) },
         );
-        font(ui, 276., 212., name, 78., rgb(0xfffbef), "serif");
+        font(
+            ui,
+            276.,
+            212.,
+            name,
+            78.,
+            if p.light { p.ink } else { rgb(0xfffbef) },
+            "serif",
+        );
         font(
             ui,
             [570., 611., 500., 611.][feature],
             230.,
             subtitle,
             61.,
-            rgb(0xff845e),
+            if p.light { p.accent() } else { rgb(0xff845e) },
             "script",
         );
         let track = key(idx);
@@ -927,7 +987,7 @@ impl View<'_> {
             288.,
             format!("{}    ·    {}", song.artist, song.album),
             17.,
-            rgb(0xe1e2e5),
+            p.grey,
         );
         let r = area(282., 332., 143., 44.);
         if pill(
@@ -969,8 +1029,15 @@ impl View<'_> {
         );
         for (i, k) in ["heart", "more"].iter().enumerate() {
             let x = 462. + 60. * i as f32;
-            ui.painter()
-                .circle_filled(pos2(x, 354.), 22., Color32::from_white_alpha(27));
+            ui.painter().circle_filled(
+                pos2(x, 354.),
+                22.,
+                if p.light {
+                    p.panel.gamma_multiply(0.86)
+                } else {
+                    Color32::from_white_alpha(27)
+                },
+            );
             if a.ib(
                 ui,
                 k,
@@ -979,7 +1046,7 @@ impl View<'_> {
                 if i == 0 && self.app.s.liked.contains(&track) {
                     ACC
                 } else {
-                    WHITE
+                    p.ink
                 },
                 if i == 0 { "喜欢" } else { "歌曲菜单" },
             ) {
@@ -991,7 +1058,7 @@ impl View<'_> {
                 }
             }
         }
-        if a.ib(ui, "chevron-left", (1213., 399.), 22., WHITE, "上一张") {
+        if a.ib(ui, "chevron-left", (1213., 399.), 22., p.ink, "上一张") {
             self.app.feature = (feature + 3) % 4
         }
         label(
@@ -1000,9 +1067,9 @@ impl View<'_> {
             399.,
             format!("0{}    ━     04", feature + 1),
             14.,
-            WHITE,
+            p.ink,
         );
-        if a.ib(ui, "chevron-right", (1380., 399.), 22., WHITE, "下一张") {
+        if a.ib(ui, "chevron-right", (1380., 399.), 22., p.ink, "下一张") {
             self.app.feature = (feature + 1) % 4
         }
         for (i, (n, t, sub)) in [

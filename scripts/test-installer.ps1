@@ -22,6 +22,8 @@ if (Test-Path -LiteralPath $key) { throw 'An installation already exists. Use a 
 $run = Join-Path $OutputDirectory ('shengyu-setup-' + [Guid]::NewGuid().ToString('N'))
 $run = [IO.Directory]::CreateDirectory($run).FullName
 $folder = -join ([char[]]@(0x58f0,0x5c7f,0x97f3,0x4e50))
+if ($binary.VersionInfo.ProductName -cne $folder -or $binary.VersionInfo.FileDescription -cne $folder -or
+    $setup.VersionInfo.ProductName -cne $folder) { throw 'Unexpected Windows product name.' }
 $dest = Join-Path $run "$folder $version"
 $other = Join-Path $run 'portable'
 $installed = Join-Path $dest 'shengyu.exe'
@@ -31,15 +33,15 @@ $oldHome = $env:SHENGYU_RUST_HOME
 $oldScreen = $env:SHENGYU_SCREEN
 $oldCapture = $env:SHENGYU_CAPTURE
 
-function Invoke-Package([string]$Path, [string]$Arguments, [switch]$ExpectFailure) {
+function Invoke-Package([string]$Path, [string]$Arguments, [int]$ExpectedExitCode = 0) {
     $options = @{ FilePath = $Path; PassThru = $true; WindowStyle = 'Hidden' }
     if ($Arguments) { $options.ArgumentList = $Arguments }
     $process = Start-Process @options
     $null = $process.Handle
     try {
         if (!$process.WaitForExit(90000)) { throw "Timeout running $Path" }
-        if (($process.ExitCode -ne 0) -ne [bool]$ExpectFailure) {
-            throw "Unexpected exit $($process.ExitCode) running $Path"
+        if ($process.ExitCode -ne $ExpectedExitCode) {
+            throw "Unexpected exit $($process.ExitCode) running $Path, expected $ExpectedExitCode"
         }
     } finally { $process.Dispose() }
 }
@@ -52,7 +54,7 @@ function Test-Registration {
 function Confirm-Install {
     if (!(Test-Registration)) { throw 'Wrong install location.' }
     $reg = Get-ItemProperty -LiteralPath $key
-    if ($reg.DisplayVersion -ne $version -or $reg.UninstallString -ne ('"' + $uninstaller + '"') -or
+    if ($reg.DisplayName -cne $folder -or $reg.DisplayVersion -ne $version -or $reg.UninstallString -ne ('"' + $uninstaller + '"') -or
         !(Test-Path -LiteralPath $uninstaller -PathType Leaf) -or !(Test-Path -LiteralPath $reg.DisplayIcon -PathType Leaf)) {
         throw 'Missing or incorrect Windows uninstall metadata.'
     }
@@ -83,7 +85,7 @@ try {
     $portable = Join-Path $other 'shengyu.exe'
     [IO.File]::WriteAllText($portable, 'existing copy')
     # NSIS requires the absolute unquoted /D argument last, including spaces.
-    Invoke-Package $setup.FullName "/S /NoShortcuts /D=$other" -ExpectFailure
+    Invoke-Package $setup.FullName "/S /NoShortcuts /D=$other" -ExpectedExitCode 4
     if ([IO.File]::ReadAllText($portable) -ne 'existing copy' -or (Test-Path -LiteralPath $key)) {
         throw 'Installer overwrote a portable copy.'
     }
@@ -99,6 +101,13 @@ try {
     }
     Write-Host 'PASS installed app launched and rendered a frame'
     $hash = (Get-FileHash -LiteralPath $state).Hash
+    # Hold a read lock to simulate a player that has not exited yet.
+    $lock = [IO.File]::Open($installed, 'Open', 'Read', 'Read')
+    try {
+        Invoke-Package $setup.FullName '/S /NoShortcuts' -ExpectedExitCode 3
+    } finally { $lock.Dispose() }
+    Confirm-Install
+    Write-Host 'PASS refused to overwrite a busy player'
     Invoke-Package $setup.FullName '/S /NoShortcuts'
     Confirm-Install
     Write-Host 'PASS reinstallation retained the custom path'

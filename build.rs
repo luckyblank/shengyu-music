@@ -7,7 +7,7 @@ fn main() {
             .set_language(0x0804)
             .set_icon("build/icon.ico")
             .set("ProductName", "声屿音乐")
-            .set("FileDescription", "声屿音乐 · 夜航")
+            .set("FileDescription", "声屿音乐")
             .set("CompanyName", "声屿音乐")
             .set("OriginalFilename", "shengyu.exe")
             .compile()

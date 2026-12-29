@@ -167,14 +167,7 @@ impl Music {
                 ui.weak("PNG   /   1200 × 1640");
                 if let Some(img) = &poster.image {
                     ui.horizontal(|ui| {
-                        if ui
-                            .add(
-                                Button::new(RichText::new("保存图片").color(Color32::WHITE))
-                                    .fill(crate::art::ACC)
-                                    .min_size(vec2(110., 34.)),
-                            )
-                            .clicked()
-                        {
+                        if ui.add(crate::panels::primary_button("保存图片")).clicked() {
                             message = match effects::save_poster(&poster.track, img) {
                                 Ok(true) => Some("海报已保存".to_owned()),
                                 Err(e) => Some(e),
