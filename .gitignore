@@ -7,3 +7,6 @@ out
 *.tsbuildinfo
 # CodeGraph 本地索引，可随时重建，不入库
 .codegraph/
+
+# Rust build outputs
+/target/

@@ -1,0 +1,686 @@
+//! Native desktop integration. All window operations run on the eframe UI thread.
+//! Media keys are received through Windows messages and SMTC without registering
+//! system-wide shortcuts. The application owns playback and consumes `poll()`.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Toggle,
+    Next,
+    Previous,
+    Show,
+    Quit,
+    Mini,
+}
+
+#[cfg(not(target_os = "windows"))]
+pub struct Desktop;
+
+#[cfg(not(target_os = "windows"))]
+impl Desktop {
+    pub fn new(_: isize) -> Self {
+        Self
+    }
+    pub fn can_hide(&self) -> bool {
+        false
+    }
+    pub fn poll(&mut self) -> Vec<Action> {
+        Vec::new()
+    }
+    pub fn update(&mut self, _: &str, _: &str, _: bool, _: f32, _: f32) {}
+}
+
+#[cfg(target_os = "windows")]
+pub use platform::Desktop;
+
+#[cfg(target_os = "windows")]
+mod platform {
+    use super::Action;
+    use std::{
+        collections::VecDeque,
+        mem::size_of,
+        sync::{
+            atomic::{AtomicBool, AtomicIsize, Ordering},
+            Arc, Mutex,
+        },
+    };
+    use windows::{
+        core::{w, HSTRING, PCWSTR},
+        Foundation::{EventRegistrationToken, TimeSpan, TypedEventHandler},
+        Media::{
+            MediaPlaybackStatus, MediaPlaybackType, SystemMediaTransportControls,
+            SystemMediaTransportControlsButton, SystemMediaTransportControlsButtonPressedEventArgs,
+            SystemMediaTransportControlsTimelineProperties,
+        },
+        Win32::{
+            Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+            System::{
+                Com::{CoCreateInstance, CLSCTX_INPROC_SERVER},
+                WinRT::{
+                    ISystemMediaTransportControlsInterop, RoInitialize, RoUninitialize,
+                    RO_INIT_SINGLETHREADED,
+                },
+            },
+            UI::{
+                Shell::{
+                    DefSubclassProc, ITaskbarList3, RemoveWindowSubclass, SetWindowSubclass,
+                    Shell_NotifyIconW, TaskbarList, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
+                    NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
+                    TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED, THBF_ENABLED, THBF_HIDDEN,
+                    THB_FLAGS, THB_ICON, THB_TOOLTIP, THUMBBUTTON,
+                },
+                WindowsAndMessaging::{
+                    AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, DestroyIcon,
+                    DestroyMenu, GetCursorPos, LoadIconW, PostMessageW, RegisterWindowMessageW,
+                    SetForegroundWindow, TrackPopupMenu, HICON, IDI_APPLICATION, LR_DEFAULTCOLOR,
+                    MF_SEPARATOR, MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP,
+                    WM_APPCOMMAND, WM_COMMAND, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_NCDESTROY,
+                    WM_NULL, WM_RBUTTONUP,
+                },
+            },
+        },
+    };
+
+    const SUBCLASS_ID: usize = 0x5348_454e;
+    const TRAY_ID: u32 = 1;
+    const TRAY_MESSAGE: u32 = WM_APP + 41;
+    const NIN_SELECT: u32 = 0x400;
+    const NIN_KEYSELECT: u32 = 0x401;
+    const THBN_CLICKED: usize = 0x1800;
+    const PREVIOUS_ID: u32 = 1101;
+    const TOGGLE_ID: u32 = 1102;
+    const NEXT_ID: u32 = 1103;
+    const SHOW_ID: usize = 1201;
+    const MINI_ID: usize = 1202;
+    const QUIT_ID: usize = 1203;
+
+    struct Shared {
+        hwnd: AtomicIsize,
+        playing: AtomicBool,
+        commands: Mutex<VecDeque<Action>>,
+        taskbar_created: AtomicBool,
+        taskbar_message: u32,
+        explorer_message: u32,
+        tray_created: AtomicBool,
+    }
+
+    impl Shared {
+        fn push(&self, action: Action) {
+            // A hidden window might not receive a redraw until it is visible again.
+            if matches!(action, Action::Show | Action::Mini | Action::Quit) {
+                let handle = self.hwnd.load(Ordering::Relaxed);
+                if handle != 0 {
+                    use windows::Win32::UI::WindowsAndMessaging::{
+                        IsWindowVisible, ShowWindowAsync, SW_SHOW,
+                    };
+                    unsafe {
+                        if !IsWindowVisible(window(handle)).as_bool() {
+                            let _ = ShowWindowAsync(window(handle), SW_SHOW);
+                        }
+                    }
+                }
+            }
+            if let Ok(mut queue) = self.commands.lock() {
+                // Bound accidental repeats without losing the most recent command.
+                if queue.len() == 64 {
+                    queue.pop_front();
+                }
+                queue.push_back(action);
+            }
+        }
+    }
+
+    pub struct Desktop {
+        shared: Arc<Shared>,
+        taskbar: Option<ITaskbarList3>,
+        controls: Option<SystemMediaTransportControls>,
+        controls_token: Option<EventRegistrationToken>,
+        tray_icon: HICON,
+        owns_tray_icon: bool,
+        button_icons: [HICON; 4],
+        subclass_installed: bool,
+        has_tray: bool,
+        toolbar_installed: bool,
+        runtime_initialized: bool,
+        title: String,
+        artist: String,
+        playing: Option<bool>,
+        progress: Option<(u64, u64)>,
+        timeline_second: Option<(u64, u64)>,
+    }
+
+    impl Desktop {
+        pub fn new(hwnd: isize) -> Self {
+            unsafe {
+                let runtime_initialized = RoInitialize(RO_INIT_SINGLETHREADED).is_ok();
+                let shared = Arc::new(Shared {
+                    hwnd: AtomicIsize::new(hwnd),
+                    playing: AtomicBool::new(false),
+                    commands: Mutex::new(VecDeque::new()),
+                    taskbar_created: AtomicBool::new(false),
+                    taskbar_message: RegisterWindowMessageW(w!("TaskbarButtonCreated")),
+                    explorer_message: RegisterWindowMessageW(w!("TaskbarCreated")),
+                    tray_created: AtomicBool::new(false),
+                });
+                let subclass_installed = hwnd != 0
+                    && SetWindowSubclass(
+                        window(hwnd),
+                        Some(subclass),
+                        SUBCLASS_ID,
+                        Arc::as_ptr(&shared) as usize,
+                    )
+                    .as_bool();
+                let owned_icon = app_icon();
+                let owns_tray_icon = owned_icon.is_some();
+                let tray_icon = owned_icon
+                    .unwrap_or_else(|| LoadIconW(None, IDI_APPLICATION).unwrap_or_default());
+                let taskbar: Option<ITaskbarList3> =
+                    CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER).ok();
+                if let Some(t) = &taskbar {
+                    let _ = t.HrInit();
+                }
+                let (controls, controls_token) = media_controls(hwnd, &shared);
+                let mut desktop = Self {
+                    shared,
+                    taskbar,
+                    controls,
+                    controls_token,
+                    tray_icon,
+                    owns_tray_icon,
+                    button_icons: [glyph_icon(0), glyph_icon(1), glyph_icon(2), glyph_icon(3)],
+                    subclass_installed,
+                    has_tray: false,
+                    toolbar_installed: false,
+                    runtime_initialized,
+                    title: String::new(),
+                    artist: String::new(),
+                    playing: None,
+                    progress: None,
+                    timeline_second: None,
+                };
+                if subclass_installed {
+                    desktop.add_tray();
+                    desktop.add_toolbar();
+                }
+                desktop
+            }
+        }
+
+        pub fn poll(&mut self) -> Vec<Action> {
+            unsafe {
+                if self.shared.tray_created.swap(false, Ordering::Relaxed) {
+                    self.add_tray();
+                }
+                if self.shared.taskbar_created.swap(false, Ordering::Relaxed) {
+                    self.toolbar_installed = false;
+                    self.add_toolbar();
+                    self.progress = None;
+                }
+            }
+            self.shared
+                .commands
+                .lock()
+                .map(|mut q| q.drain(..).collect())
+                .unwrap_or_default()
+        }
+
+        pub fn update(
+            &mut self,
+            title: &str,
+            artist: &str,
+            playing: bool,
+            position: f32,
+            duration: f32,
+        ) {
+            let hwnd = self.shared.hwnd.load(Ordering::Relaxed);
+            if hwnd == 0 {
+                return;
+            }
+            let metadata_changed = title != self.title || artist != self.artist;
+            let playing_changed = self.playing != Some(playing);
+            self.shared.playing.store(playing, Ordering::Relaxed);
+            self.title = title.to_owned();
+            self.artist = artist.to_owned();
+            self.playing = Some(playing);
+            let total = if duration.is_finite() && duration > 0.0 {
+                (duration as f64 * 1000.0) as u64
+            } else {
+                0
+            };
+            let elapsed = if position.is_finite() && position > 0.0 {
+                ((position as f64 * 1000.0) as u64).min(total)
+            } else {
+                0
+            };
+            unsafe {
+                if metadata_changed || playing_changed {
+                    let mut data = self.tray_data();
+                    data.uFlags = NIF_TIP;
+                    let caption = if title.is_empty() {
+                        "声屿音乐".to_owned()
+                    } else {
+                        format!(
+                            "{} · {}{}",
+                            title,
+                            artist,
+                            if playing { "" } else { "（已暂停）" }
+                        )
+                    };
+                    let mut tip = [0; 128];
+                    wide_copy(&mut tip, &caption);
+                    data.szTip = tip;
+                    let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+                    if self.toolbar_installed {
+                        if let Some(t) = &self.taskbar {
+                            let _ = t.ThumbBarUpdateButtons(window(hwnd), &self.buttons(false));
+                        }
+                    }
+                    if let Some(controls) = &self.controls {
+                        let _ = controls.SetPlaybackStatus(if title.is_empty() {
+                            MediaPlaybackStatus::Stopped
+                        } else if playing {
+                            MediaPlaybackStatus::Playing
+                        } else {
+                            MediaPlaybackStatus::Paused
+                        });
+                        if metadata_changed {
+                            if let Ok(display) = controls.DisplayUpdater() {
+                                let _ = display.SetType(MediaPlaybackType::Music);
+                                if let Ok(music) = display.MusicProperties() {
+                                    let _ = music.SetTitle(&HSTRING::from(title));
+                                    let _ = music.SetArtist(&HSTRING::from(artist));
+                                }
+                                let _ = display.Update();
+                            }
+                        }
+                    }
+                }
+                if self.progress != Some((elapsed, total)) || playing_changed {
+                    if let Some(t) = &self.taskbar {
+                        let _ = t.SetProgressState(
+                            window(hwnd),
+                            if total == 0 {
+                                TBPF_NOPROGRESS
+                            } else if playing {
+                                TBPF_NORMAL
+                            } else {
+                                TBPF_PAUSED
+                            },
+                        );
+                        if total > 0 {
+                            let _ = t.SetProgressValue(window(hwnd), elapsed, total);
+                        }
+                    }
+                    self.progress = Some((elapsed, total));
+                }
+                let seconds = (elapsed / 1000, total / 1000);
+                if self.timeline_second != Some(seconds) {
+                    if let Some(controls) = &self.controls {
+                        if let Ok(timeline) = SystemMediaTransportControlsTimelineProperties::new()
+                        {
+                            let end = TimeSpan {
+                                Duration: (total.min(i64::MAX as u64 / 10_000) * 10_000) as i64,
+                            };
+                            let _ = timeline.SetStartTime(TimeSpan { Duration: 0 });
+                            let _ = timeline.SetMinSeekTime(TimeSpan { Duration: 0 });
+                            let _ = timeline.SetEndTime(end);
+                            let _ = timeline.SetMaxSeekTime(end);
+                            let _ = timeline.SetPosition(TimeSpan {
+                                Duration: (elapsed.min(i64::MAX as u64 / 10_000) * 10_000) as i64,
+                            });
+                            let _ = controls.UpdateTimelineProperties(&timeline);
+                        }
+                    }
+                    self.timeline_second = Some(seconds);
+                }
+            }
+        }
+
+        pub fn can_hide(&self) -> bool {
+            self.has_tray
+        }
+        fn tray_data(&self) -> NOTIFYICONDATAW {
+            NOTIFYICONDATAW {
+                cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: window(self.shared.hwnd.load(Ordering::Relaxed)),
+                uID: TRAY_ID,
+                ..Default::default()
+            }
+        }
+
+        unsafe fn add_tray(&mut self) {
+            if !self.subclass_installed || self.shared.hwnd.load(Ordering::Relaxed) == 0 {
+                return;
+            }
+            let mut data = self.tray_data();
+            data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+            data.uCallbackMessage = TRAY_MESSAGE;
+            data.hIcon = self.tray_icon;
+            let mut tip = [0; 128];
+            wide_copy(&mut tip, "声屿音乐");
+            data.szTip = tip;
+            self.has_tray = Shell_NotifyIconW(NIM_ADD, &data).as_bool();
+            if self.has_tray {
+                data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+                let _ = Shell_NotifyIconW(NIM_SETVERSION, &data);
+            }
+        }
+
+        fn buttons(&self, hide: bool) -> [THUMBBUTTON; 3] {
+            let playing = self.playing.unwrap_or(false);
+            let details = [
+                (PREVIOUS_ID, 0, "上一首"),
+                (
+                    TOGGLE_ID,
+                    if playing { 2 } else { 1 },
+                    if playing { "暂停" } else { "播放" },
+                ),
+                (NEXT_ID, 3, "下一首"),
+            ];
+            details.map(|(id, icon, tip)| {
+                let mut button = THUMBBUTTON {
+                    dwMask: THB_ICON | THB_TOOLTIP | THB_FLAGS,
+                    iId: id,
+                    hIcon: self.button_icons[icon],
+                    dwFlags: if hide { THBF_HIDDEN } else { THBF_ENABLED },
+                    ..Default::default()
+                };
+                wide_copy(&mut button.szTip, tip);
+                button
+            })
+        }
+
+        unsafe fn add_toolbar(&mut self) {
+            let hwnd = self.shared.hwnd.load(Ordering::Relaxed);
+            if !self.subclass_installed || hwnd == 0 || self.toolbar_installed {
+                return;
+            }
+            if let Some(t) = &self.taskbar {
+                self.toolbar_installed = t
+                    .ThumbBarAddButtons(window(hwnd), &self.buttons(false))
+                    .is_ok();
+            }
+        }
+    }
+
+    impl Drop for Desktop {
+        fn drop(&mut self) {
+            unsafe {
+                if let Some(controls) = self.controls.take() {
+                    if let Some(token) = self.controls_token.take() {
+                        let _ = controls.RemoveButtonPressed(token);
+                    }
+                    let _ = controls.SetIsEnabled(false);
+                }
+                let hwnd = self.shared.hwnd.load(Ordering::Relaxed);
+                if hwnd != 0 {
+                    if let Some(t) = self.taskbar.take() {
+                        let _ = t.SetProgressState(window(hwnd), TBPF_NOPROGRESS);
+                        if self.toolbar_installed {
+                            let _ = t.ThumbBarUpdateButtons(window(hwnd), &self.buttons(true));
+                        }
+                    }
+                    let _ = Shell_NotifyIconW(NIM_DELETE, &self.tray_data());
+                    if self.subclass_installed {
+                        let _ = RemoveWindowSubclass(window(hwnd), Some(subclass), SUBCLASS_ID);
+                    }
+                }
+                self.taskbar = None;
+                if self.owns_tray_icon {
+                    let _ = DestroyIcon(self.tray_icon);
+                }
+                for icon in self.button_icons {
+                    if !icon.0.is_null() {
+                        let _ = DestroyIcon(icon);
+                    }
+                }
+                if self.runtime_initialized {
+                    RoUninitialize();
+                }
+            }
+        }
+    }
+
+    fn window(hwnd: isize) -> HWND {
+        HWND(hwnd as *mut core::ffi::c_void)
+    }
+
+    fn wide_copy<const N: usize>(target: &mut [u16; N], text: &str) {
+        target.fill(0);
+        let mut index = 0;
+        for character in text.chars().filter(|c| *c != '\0') {
+            let mut pair = [0; 2];
+            let units = character.encode_utf16(&mut pair);
+            if index + units.len() >= N {
+                break;
+            }
+            target[index..index + units.len()].copy_from_slice(units);
+            index += units.len();
+        }
+    }
+
+    unsafe extern "system" fn subclass(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _: usize,
+        reference: usize,
+    ) -> LRESULT {
+        let shared = &*(reference as *const Shared);
+        if shared.taskbar_message != 0 && message == shared.taskbar_message {
+            shared.taskbar_created.store(true, Ordering::Relaxed);
+        } else if shared.explorer_message != 0 && message == shared.explorer_message {
+            shared.tray_created.store(true, Ordering::Relaxed);
+        } else if message == TRAY_MESSAGE {
+            match (lparam.0 as u32) & 0xffff {
+                NIN_SELECT | NIN_KEYSELECT | WM_LBUTTONDBLCLK => shared.push(Action::Show),
+                WM_CONTEXTMENU | WM_RBUTTONUP => tray_menu(hwnd, shared),
+                _ => {}
+            }
+            return LRESULT(0);
+        } else if message == WM_COMMAND && (wparam.0 >> 16) & 0xffff == THBN_CLICKED {
+            let action = match (wparam.0 & 0xffff) as u32 {
+                PREVIOUS_ID => Some(Action::Previous),
+                TOGGLE_ID => Some(Action::Toggle),
+                NEXT_ID => Some(Action::Next),
+                _ => None,
+            };
+            if let Some(action) = action {
+                shared.push(action);
+                return LRESULT(0);
+            }
+        } else if message == WM_APPCOMMAND {
+            let command = ((lparam.0 as usize >> 16) & 0x0fff) as u32;
+            let playing = shared.playing.load(Ordering::Relaxed);
+            let action = match command {
+                11 => Some(Action::Next),
+                12 => Some(Action::Previous),
+                14 => Some(Action::Toggle),
+                13 | 47 if playing => Some(Action::Toggle),
+                46 if !playing => Some(Action::Toggle),
+                _ => None,
+            };
+            if let Some(action) = action {
+                shared.push(action);
+                return LRESULT(1);
+            }
+        } else if message == WM_NCDESTROY {
+            let data = NOTIFYICONDATAW {
+                cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: TRAY_ID,
+                ..Default::default()
+            };
+            let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+            let _ = RemoveWindowSubclass(hwnd, Some(subclass), SUBCLASS_ID);
+            shared.hwnd.store(0, Ordering::Relaxed);
+        }
+        DefSubclassProc(hwnd, message, wparam, lparam)
+    }
+
+    unsafe fn tray_menu(hwnd: HWND, shared: &Shared) {
+        let Ok(menu) = CreatePopupMenu() else {
+            return;
+        };
+        let _ = AppendMenuW(menu, MF_STRING, SHOW_ID, w!("打开声屿音乐"));
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            TOGGLE_ID as usize,
+            if shared.playing.load(Ordering::Relaxed) {
+                w!("暂停")
+            } else {
+                w!("播放")
+            },
+        );
+        let _ = AppendMenuW(menu, MF_STRING, PREVIOUS_ID as usize, w!("上一首"));
+        let _ = AppendMenuW(menu, MF_STRING, NEXT_ID as usize, w!("下一首"));
+        let _ = AppendMenuW(menu, MF_STRING, MINI_ID, w!("迷你播放器"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, QUIT_ID, w!("退出"));
+        let mut point = POINT::default();
+        let _ = GetCursorPos(&mut point);
+        let _ = SetForegroundWindow(hwnd);
+        let command = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            point.x,
+            point.y,
+            0,
+            hwnd,
+            None,
+        )
+        .0 as usize;
+        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        let action = match command {
+            SHOW_ID => Some(Action::Show),
+            QUIT_ID => Some(Action::Quit),
+            MINI_ID => Some(Action::Mini),
+            n if n == TOGGLE_ID as usize => Some(Action::Toggle),
+            n if n == PREVIOUS_ID as usize => Some(Action::Previous),
+            n if n == NEXT_ID as usize => Some(Action::Next),
+            _ => None,
+        };
+        if let Some(action) = action {
+            shared.push(action);
+        }
+    }
+
+    unsafe fn media_controls(
+        hwnd: isize,
+        shared: &Arc<Shared>,
+    ) -> (
+        Option<SystemMediaTransportControls>,
+        Option<EventRegistrationToken>,
+    ) {
+        if hwnd == 0 {
+            return (None, None);
+        }
+        let result = windows::core::factory::<
+            SystemMediaTransportControls,
+            ISystemMediaTransportControlsInterop,
+        >()
+        .and_then(|factory| factory.GetForWindow::<_, SystemMediaTransportControls>(window(hwnd)));
+        let Ok(controls) = result else {
+            return (None, None);
+        };
+        let _ = controls.SetIsPlayEnabled(true);
+        let _ = controls.SetIsPauseEnabled(true);
+        let _ = controls.SetIsNextEnabled(true);
+        let _ = controls.SetIsPreviousEnabled(true);
+        let _ = controls.SetIsStopEnabled(false);
+        let _ = controls.SetIsEnabled(true);
+        let state = Arc::clone(shared);
+        let token = controls
+            .ButtonPressed(&TypedEventHandler::new(
+                move |_, args: &Option<SystemMediaTransportControlsButtonPressedEventArgs>| {
+                    if let Some(args) = args {
+                        if let Ok(button) = args.Button() {
+                            let playing = state.playing.load(Ordering::Relaxed);
+                            let action = match button {
+                                SystemMediaTransportControlsButton::Next => Some(Action::Next),
+                                SystemMediaTransportControlsButton::Previous => {
+                                    Some(Action::Previous)
+                                }
+                                SystemMediaTransportControlsButton::Play if !playing => {
+                                    Some(Action::Toggle)
+                                }
+                                SystemMediaTransportControlsButton::Pause if playing => {
+                                    Some(Action::Toggle)
+                                }
+                                _ => None,
+                            };
+                            if let Some(action) = action {
+                                state.push(action);
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+            ))
+            .ok();
+        (Some(controls), token)
+    }
+
+    unsafe fn app_icon() -> Option<HICON> {
+        let bytes = include_bytes!("../resources/icon.ico");
+        if bytes.len() < 22 || bytes[2..4] != [1, 0] {
+            return None;
+        }
+        let count = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
+        let mut best = None;
+        for i in 0..count {
+            let start = 6 + i * 16;
+            let Some(entry) = bytes.get(start..start + 16) else {
+                break;
+            };
+            let width = if entry[0] == 0 { 256 } else { entry[0] as i32 };
+            let len = u32::from_le_bytes(entry[8..12].try_into().ok()?) as usize;
+            let offset = u32::from_le_bytes(entry[12..16].try_into().ok()?) as usize;
+            if let Some(data) = offset
+                .checked_add(len)
+                .and_then(|end| bytes.get(offset..end))
+            {
+                let score = (width - 32).abs();
+                if best.as_ref().is_none_or(|(previous, _)| score < *previous) {
+                    best = Some((score, data));
+                }
+            }
+        }
+        let (_, data) = best?;
+        CreateIconFromResourceEx(data, true, 0x0003_0000, 32, 32, LR_DEFAULTCOLOR).ok()
+    }
+
+    // Own small white transport glyphs. These native icons do not depend on fonts.
+    unsafe fn glyph_icon(shape: usize) -> HICON {
+        let mut dib = vec![0_u8; 40 + 32 * 32 * 4 + 32 * 4];
+        dib[0..4].copy_from_slice(&40_u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&32_i32.to_le_bytes());
+        dib[8..12].copy_from_slice(&64_i32.to_le_bytes());
+        dib[12..14].copy_from_slice(&1_u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&32_u16.to_le_bytes());
+        for y in 0..32_i32 {
+            for x in 0..32_i32 {
+                let filled = match shape {
+                    0 => {
+                        (7..=10).contains(&x) && (7..=24).contains(&y)
+                            || (12..=24).contains(&x) && (y - 16).abs() <= (x - 11) * 2 / 3
+                    }
+                    1 => (10..=24).contains(&x) && (y - 16).abs() <= (24 - x) * 2 / 3,
+                    2 => ((8..=12).contains(&x) || (19..=23).contains(&x)) && (7..=24).contains(&y),
+                    _ => {
+                        (21..=24).contains(&x) && (7..=24).contains(&y)
+                            || (7..=19).contains(&x) && (y - 16).abs() <= (20 - x) * 2 / 3
+                    }
+                };
+                if filled {
+                    let offset = 40 + ((31 - y) * 32 + x) as usize * 4;
+                    dib[offset..offset + 4].fill(255);
+                }
+            }
+        }
+        CreateIconFromResourceEx(&dib, true, 0x0003_0000, 32, 32, LR_DEFAULTCOLOR)
+            .unwrap_or_default()
+    }
+}

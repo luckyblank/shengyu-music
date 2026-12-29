@@ -1,11 +1,11 @@
 Option Explicit
 
 Dim shell, fileSystem, projectRoot, scriptPath, powershellPath
-Dim command, argument, extraArguments, exitCode, profilePath, logPath
+Dim command, argument, extraArguments, exitCode, logPath
 Set shell = CreateObject("WScript.Shell")
 Set fileSystem = CreateObject("Scripting.FileSystemObject")
 projectRoot = fileSystem.GetParentFolderName(WScript.ScriptFullName)
-scriptPath = fileSystem.BuildPath(projectRoot, "scripts\start-project.ps1")
+scriptPath = fileSystem.BuildPath(projectRoot, "scripts\start-native.ps1")
 powershellPath = shell.ExpandEnvironmentStrings("%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe")
 extraArguments = ""
 
@@ -34,11 +34,7 @@ End If
 On Error GoTo 0
 
 If exitCode <> 0 Then
-  profilePath = shell.Environment("PROCESS")("SHENGYU_USER_DATA_DIR")
-  If Len(Trim(profilePath)) = 0 Then
-    profilePath = fileSystem.BuildPath(shell.ExpandEnvironmentStrings("%USERPROFILE%"), ".shengyu-music")
-  End If
-  logPath = fileSystem.BuildPath(profilePath, "logs\launcher.log")
+  logPath = fileSystem.BuildPath(projectRoot, "dist\launcher.log")
   MsgBox "Startup failed (exit code " & exitCode & ")." & vbCrLf & "See: " & logPath & vbCrLf & "Run start.bat to see the error details.", vbCritical, "Shengyu Music"
 End If
 WScript.Quit exitCode
